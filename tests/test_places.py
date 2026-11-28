@@ -49,7 +49,9 @@ def test_remote_region_filter():
     assert check_remote_region({**row, "applicant_location": "CZ, PL"}, cfg) is None
     assert check_remote_region({**row, "applicant_location": None}, cfg) is None
     assert check_remote_region({**row, "work_mode": "onsite"}, cfg) is None
-    assert check_remote_region({**row, "market": "ua", "applicant_location": "UA"}, cfg) is None
+    ua = {**row, "market": "ua", "applicant_location": "UA"}
+    assert check_remote_region(ua, cfg) == "Место: удалённо только для UA"
+    assert check_remote_region({**ua, "applicant_location": "Europe"}, cfg) is None
 
 
 def test_senior_word_reads_slugs():

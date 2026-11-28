@@ -20,9 +20,11 @@ log = logging.getLogger(__name__)
 PROMPT_VERSION = "1"
 # Extra rules for the Ukrainian remote market. Versioned separately, so changing them re-scores
 # only Ukrainian vacancies; Czech ones keep their hash and are not re-scored.
-UA_PROMPT_VERSION = "ua1"
+UA_PROMPT_VERSION = "ua2"
 TRACKS = ("ai", "qa", "hr")
 BARRIERS = ("low", "medium", "high")
+# Ukrainian ads only: is the job only for people in Ukraine? "yes" is filtered out (filters.py).
+UKRAINE_ONLY = ("yes", "likely", "no")
 MAX_DESCRIPTION_CHARS = 8000
 
 SCHEMA = {
@@ -37,6 +39,14 @@ SCHEMA = {
     },
     "required": ["score_ai", "score_qa", "score_hr", "entry_barrier", "fits", "gaps"],
     "additionalProperties": False,
+}
+UA_SCHEMA = {
+    **SCHEMA,
+    "properties": {
+        **SCHEMA["properties"],
+        "ukraine_only": {"type": "string", "enum": list(UKRAINE_ONLY)},
+    },
+    "required": [*SCHEMA["required"], "ukraine_only"],
 }
 
 SYSTEM_PROMPT = """\
@@ -70,12 +80,18 @@ This ad is from a Ukrainian job board (DOU.ua or Djinni) and is a remote job. Th
 in Prague, Czechia (see the profile) and would work remotely from there.
 - Ukrainian or Russian as the ad's language or as a requirement is not a gap: the profile lists
   both as native. Salaries in USD are normal for this market.
-- If the ad requires the candidate to be physically in Ukraine, to register as a Ukrainian sole
-  proprietor (FOP / ФОП), to have Ukrainian tax residency, or to come to an office in Ukraine,
-  make that the FIRST item of gaps, in Russian (e.g. "Нужно находиться в Украине", "Работа через
-  ФОП"). Only mark it: do not lower the scores or raise entry_barrier because of it.
+- ukraine_only: is the job only for people in Ukraine?
+  * "yes": the ad says so outright: the candidate must be physically in Ukraine or live in a
+    Ukrainian city, must register as a Ukrainian sole proprietor (FOP / ФОП), must have Ukrainian
+    tax residency, is employed officially in Ukraine (Дія.Сіті, military deferment / бронювання),
+    or must come to an office in Ukraine (even for onboarding only);
+  * "likely": the ad only hints at it (e.g. Kyiv hours and benefits, nothing stated outright);
+  * "no": nothing points to it, or applicants from abroad are explicitly welcome.
+  For "yes" or "likely" make the requirement the FIRST item of gaps, in Russian (e.g. "Нужно
+  находиться в Украине", "Работа через ФОП", "Вероятно, нужно находиться в Украине").
+  Do not lower the scores or raise entry_barrier because of it: it is handled separately.
 - "applicants must live in" (if given) is what the job board states. Do not lower the scores
-  because of it either; it is shown to the candidate separately.
+  because of it either; it is handled separately.
 """
 
 
@@ -91,6 +107,10 @@ def system_prompt(row) -> str:
     return SYSTEM_PROMPT + UA_ADDENDUM if is_ua(row) else SYSTEM_PROMPT
 
 
+def schema(row) -> dict:
+    return UA_SCHEMA if is_ua(row) else SCHEMA
+
+
 @dataclass(slots=True)
 class Score:
     score_ai: int
@@ -99,6 +119,7 @@ class Score:
     entry_barrier: str
     fits: list[str]
     gaps: list[str]
+    ukraine_only: str | None = None  # Ukrainian ads only, see UKRAINE_ONLY
 
     @property
     def best_track(self) -> str:
@@ -109,14 +130,18 @@ class Score:
         return getattr(self, f"score_{self.best_track}")
 
 
-def parse_score(data: dict) -> Score:
-    """Validate the model output (the schema is enforced upstream, but don't trust it blindly)."""
+def parse_score(data: dict, ua: bool = False) -> Score:
+    """Validate the model output (the schema is enforced upstream, but don't trust it blindly).
+    `ua`: a Ukrainian ad, which must also answer ukraine_only."""
     try:
         values = {f"score_{t}": int(data[f"score_{t}"]) for t in TRACKS}
         barrier = data["entry_barrier"]
         fits, gaps = list(data["fits"]), list(data["gaps"])
+        ukraine_only = data["ukraine_only"] if ua else None
     except (KeyError, TypeError, ValueError) as e:
         raise ValueError(f"bad score payload: {data!r}") from e
+    if ua and ukraine_only not in UKRAINE_ONLY:
+        raise ValueError(f"unknown ukraine_only {ukraine_only!r}")
     if any(not 0 <= v <= 100 for v in values.values()):
         raise ValueError(f"score out of range: {values}")
     if barrier not in BARRIERS:
@@ -126,6 +151,7 @@ def parse_score(data: dict) -> Score:
         entry_barrier=barrier,
         fits=[str(x) for x in fits[:3]],
         gaps=[str(x) for x in gaps[:3]],
+        ukraine_only=ukraine_only,
     )
 
 
@@ -255,7 +281,9 @@ def save_score(
     version: str = PROMPT_VERSION,
 ) -> None:
     conn.execute(
-        "INSERT OR REPLACE INTO scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO scores (vacancy_id, score, best_track, score_ai, score_qa, "
+        "score_hr, entry_barrier, fits, gaps, model, prompt_version, input_hash, scored_at, "
+        "ukraine_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             vacancy_id,
             s.score,
@@ -270,6 +298,7 @@ def save_score(
             version,
             ihash,
             datetime.now(UTC).isoformat(timespec="seconds"),
+            s.ukraine_only,
         ),
     )
     conn.commit()
@@ -304,7 +333,8 @@ def score_pending(
     streak = 0
     for row in todo:
         try:
-            s = parse_score(runner(system_prompt(row), vacancy_prompt(row, profile), SCHEMA))
+            out = runner(system_prompt(row), vacancy_prompt(row, profile), schema(row))
+            s = parse_score(out, ua=is_ua(row))
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             stats["failed"] += 1
             streak += 1

@@ -1,5 +1,6 @@
 import json
 import subprocess
+from dataclasses import replace
 
 import pytest
 
@@ -261,12 +262,14 @@ def test_czech_hash_is_unchanged_by_the_ua_rules():
     assert scoring.system_prompt(row) == scoring.SYSTEM_PROMPT
 
 
-def test_ua_prompt_marks_location_requirements_without_penalty():
+def test_ua_prompt_asks_about_ukraine_only_without_penalty():
     row = _ua_row()
-    assert scoring.prompt_version(row) == "1+ua1"
+    assert scoring.prompt_version(row) == "1+ua2"
+    assert "ukraine_only" in scoring.schema(row)["required"]
+    assert "ukraine_only" not in scoring.schema(_ua_row(market="cz"))["properties"]
     system = scoring.system_prompt(row)
     assert system.startswith(scoring.SYSTEM_PROMPT) and "ФОП" in system
-    assert "do not lower the scores" in system
+    assert "Do not lower the scores" in system
     assert "applicants must live in (stated by the job board): UA" in scoring.vacancy_prompt(
         row, PROFILE
     )
@@ -282,10 +285,45 @@ def test_score_pending_uses_ua_prompt_and_stores_its_version(conn):
             systems.append(system)
             return super().__call__(system, prompt, schema)
 
-    scoring.score_pending(conn, Recording([GOOD] * 4), PROFILE)
+    scoring.score_pending(
+        conn, Recording([GOOD | UA, GOOD, GOOD, GOOD]), PROFILE
+    )  # newest (UA) first
     stored = dict(conn.execute("SELECT vacancy_id, prompt_version FROM scores").fetchall())
     ua_id = conn.execute("SELECT id FROM vacancies WHERE market = 'ua'").fetchone()[0]
-    assert stored[ua_id] == "1+ua1"
+    assert stored[ua_id] == "1+ua2"
     assert {v for k, v in stored.items() if k != ua_id} == {"1"}
     assert sum("ФОП" in s for s in systems) == 1
     assert scoring.pending(conn, PROFILE) == []  # nothing left: hashes match the versions
+    flags = dict(conn.execute("SELECT vacancy_id, ukraine_only FROM scores").fetchall())
+    assert flags[ua_id] == "likely"
+    assert {v for k, v in flags.items() if k != ua_id} == {None}
+
+
+UA = {"ukraine_only": "likely"}
+
+
+def test_parse_score_requires_ukraine_only_for_ua_ads():
+    assert scoring.parse_score(GOOD | {"ukraine_only": "yes"}, ua=True).ukraine_only == "yes"
+    assert scoring.parse_score(GOOD | {"ukraine_only": "yes"}).ukraine_only is None
+    with pytest.raises(ValueError):
+        scoring.parse_score(GOOD, ua=True)
+    with pytest.raises(ValueError):
+        scoring.parse_score(GOOD | {"ukraine_only": "maybe"}, ua=True)
+
+
+def test_ukraine_only_yes_is_filtered_out_and_still_rescored(conn):
+    from jobservice.filters import FilterConfig, apply_filters
+
+    db.upsert(conn, Vacancy(source="dou", external_id="u1", title="UA QA", url="https://ua/1",
+                            market="ua", description_text="Тільки з України, ФОП"))  # fmt: skip
+    ua_id = conn.execute("SELECT id FROM vacancies WHERE market = 'ua'").fetchone()[0]
+    s = scoring.parse_score(GOOD | {"ukraine_only": "yes"}, ua=True)
+    scoring.save_score(conn, ua_id, s, "m", "old-hash", "1+ua2")
+    apply_filters(conn, FilterConfig())
+    reason = conn.execute("SELECT filter_reason FROM vacancies WHERE id = ?", (ua_id,)).fetchone()
+    assert reason[0] == "Оценка: только для кандидатов в Украине"
+    assert ua_id in {r["id"] for r in scoring.pending(conn, PROFILE)}  # stale hash: re-scored
+    scoring.save_score(conn, ua_id, replace(s, ukraine_only="likely"), "m", "h", "1+ua2")
+    apply_filters(conn, FilterConfig())
+    reason = conn.execute("SELECT filter_reason FROM vacancies WHERE id = ?", (ua_id,)).fetchone()
+    assert reason[0] is None  # "likely" stays visible, marked in gaps

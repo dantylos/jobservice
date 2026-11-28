@@ -82,8 +82,6 @@ def check_location(row: Mapping, cfg: FilterConfig) -> str | None:
 def check_remote_region(row: Mapping, cfg: FilterConfig) -> str | None:
     """Remote work the candidate cannot take from Czechia ("Poland only")."""
     data = dict(row)
-    if data.get("market") == "ua":  # the Ukrainian tab only marks it (see scoring.py)
-        return None
     location = data.get("applicant_location")
     if "remote" not in (data.get("work_mode") or "").split(",") or open_to_czechia(location):
         return None
@@ -263,6 +261,13 @@ def check_score(row: Mapping, cfg: FilterConfig) -> str | None:
     return None
 
 
+def check_ukraine_only(row: Mapping, cfg: FilterConfig) -> str | None:
+    """The model read in the ad that the job is only for people in Ukraine (FOP, office, ...)."""
+    if dict(row).get("ukraine_only") == "yes":
+        return SCORE_REASON + "только для кандидатов в Украине"
+    return None
+
+
 # ---- all together ---------------------------------------------------------------------
 
 CHECKS = (
@@ -271,6 +276,7 @@ CHECKS = (
     check_seniority,
     check_salary,
     check_languages,
+    check_ukraine_only,
     check_score,
 )
 
@@ -296,7 +302,7 @@ def dedup_key(row: Mapping) -> str:
 def apply_filters(conn: sqlite3.Connection, cfg: FilterConfig) -> dict[str, int]:
     """Recompute filter_reason for every vacancy. Returns counts for logging."""
     rows = conn.execute(
-        "SELECT vacancies.*, scores.score, scores.entry_barrier FROM vacancies "
+        "SELECT vacancies.*, scores.score, scores.entry_barrier, scores.ukraine_only FROM vacancies "
         "LEFT JOIN scores ON scores.vacancy_id = vacancies.id"
     ).fetchall()
     reasons = {r["id"]: evaluate(r, cfg) for r in rows}

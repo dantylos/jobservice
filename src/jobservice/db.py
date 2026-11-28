@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS scores (
     model          TEXT,
     prompt_version TEXT NOT NULL,
     input_hash     TEXT NOT NULL,
-    scored_at      TEXT NOT NULL
+    scored_at      TEXT NOT NULL,
+    ukraine_only   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_scores_score ON scores (score);
 CREATE TABLE IF NOT EXISTS pitches (
@@ -89,6 +90,11 @@ _MIGRATIONS = {
     "applicant_location": "ALTER TABLE vacancies ADD COLUMN applicant_location TEXT",
 }
 
+_SCORE_MIGRATIONS = {
+    # Ukrainian ads: "yes" / "likely" / "no" (see scoring.UKRAINE_ONLY); NULL for Czech ones.
+    "ukraine_only": "ALTER TABLE scores ADD COLUMN ukraine_only TEXT",
+}
+
 MARKETS = ("cz", "ua")
 
 
@@ -100,6 +106,10 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     columns = {r["name"] for r in conn.execute("PRAGMA table_info(vacancies)")}
     for column, ddl in _MIGRATIONS.items():
+        if column not in columns:
+            conn.execute(ddl)
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(scores)")}
+    for column, ddl in _SCORE_MIGRATIONS.items():
         if column not in columns:
             conn.execute(ddl)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vacancies_status ON vacancies (status)")

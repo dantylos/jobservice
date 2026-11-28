@@ -31,3 +31,17 @@ def test_same_id_different_source_is_separate():
     db.upsert(conn, make(source="startupjobs"))
     assert conn.execute("SELECT COUNT(*) FROM vacancies").fetchone()[0] == 2
     assert db.ids_with_description(conn, "jobscz") == set()
+
+
+def test_connect_adds_ukraine_only_to_old_scores_table(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript(db.SCHEMA.replace(",\n    ukraine_only   TEXT", ""))
+    old.close()
+    assert "ukraine_only" not in {
+        r[1] for r in sqlite3.connect(path).execute("PRAGMA table_info(scores)")
+    }
+    conn = db.connect(path)
+    assert "ukraine_only" in {r["name"] for r in conn.execute("PRAGMA table_info(scores)")}
