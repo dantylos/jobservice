@@ -9,9 +9,9 @@ from datetime import UTC, datetime
 
 from jobservice.scoring import TRACKS, Runner
 
-PROMPT_VERSION = "2"
+PROMPT_VERSION = "3"
 LANGUAGES = ("cs", "en", "uk", "ru")
-MAX_CHARS = 2000
+MAX_CHARS = 1200  # prompt asks for 450-750; this only rejects runaway output
 MAX_DESCRIPTION_CHARS = 8000
 
 SCHEMA = {
@@ -34,17 +34,22 @@ Rules:
   Ukrainian ("uk"), Russian ad -> Russian ("ru"), otherwise English ("en"). A mixed ad: the
   language of most of its text. Write natural, simple, correct language; no stiff formalities.
 - If you write in Czech, include one plain sentence saying the candidate works in English and
-  their Czech is at A2-B1 level and improving. Never imply better Czech than that.
-- Use the CV of the track that fits this ad best (a hint may be given). Pick the 1-2 projects or
-  experiences that prove the ad's key requirements, with concrete evidence (numbers, tools)
-  exactly as stated in the profile. Never invent facts, numbers, employers or skills.
-- Say specifically what the candidate would do for this company in the first months, based on
-  the ad text only. Do not invent facts about the company.
-- One short line on practicalities: available immediately, full-time, no work permit or
-  sponsorship needed. For a remote job from a Ukrainian board (marked in the input) say instead:
-  available immediately, full-time, working remotely from Prague (CET).
-- 600-1100 characters, 2-4 short paragraphs separated by blank lines, plain text, no markdown,
-  no placeholders, no greeting with an unknown name, no signature block. First person.
+  their Czech is at A2-B1 level and improving (in paragraph 3). Never imply better Czech.
+- Use the CV of the track that fits this ad best (a hint may be given). Never invent facts,
+  numbers, employers or skills; use evidence (numbers, tools) exactly as stated in the profile.
+- Structure: exactly three short paragraphs separated by blank lines, each with one job:
+  1. Fit (2-3 sentences): the 1-2 experiences or projects that best prove THIS ad's key
+     requirements, with concrete evidence. Choose them per ad; skip everything else.
+  2. Plan (1-2 sentences): what the candidate would do for this company in the first months,
+     based on the ad text only. Do not invent facts about the company.
+  3. Practicalities (one line): available immediately, full-time, no work permit or sponsorship
+     needed. For a remote job from a Ukrainian board (marked in the input) say instead:
+     available immediately, full-time, working remotely from Prague (CET). In Czech, add the
+     language sentence here.
+- Length: 450-750 characters in total. Cut anything that does not serve one of the three
+  paragraphs; one strong proof beats several weak ones.
+- Plain text, no markdown or bullet lists, no placeholders, no greeting with an unknown name, no
+  signature block. First person.
 - Avoid clichés ("passionate", "team player", "I am writing to apply").
 """
 
