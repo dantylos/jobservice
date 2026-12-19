@@ -2,7 +2,8 @@
 
 [English](README.md) · Русский
 
-Сборщик вакансий с [Jobs.cz](https://www.jobs.cz) и [StartupJobs.cz](https://www.startupjobs.cz) в SQLite.
+Сборщик вакансий с [Jobs.cz](https://www.jobs.cz), [StartupJobs.cz](https://www.startupjobs.cz),
+[JenPráce.cz](https://www.jenprace.cz) и других сайтов в SQLite.
 
 ## Установка
 
@@ -29,7 +30,7 @@ uv run jobservice collect --source startupjobs --refresh
 остаются в базе с причиной: так их не нужно заново оценивать при каждом сборе, а смена порогов
 в `.env` применяется и к ним. Сводка причин: `uv run jobservice filter --stats`.
 
-Вакансии делятся на два рынка: **Чехия** (Jobs.cz, StartupJobs) и **Украина (remote)**
+Вакансии делятся на два рынка: **Чехия** (Jobs.cz, StartupJobs, JenPráce) и **Украина (remote)**
 (DOU.ua и Djinni, через официальные RSS-ленты remote-вакансий: категории и опыт задаются
 `JOBS_DOU_*` и `JOBS_DJINNI_*`; у Djinni компания, зарплата и страна кандидатов берутся со
 страницы вакансии, один раз для каждой новой; зарплаты в $ переводятся в € по `JOBS_EUR_USD`). На странице у каждого рынка своя вкладка
@@ -129,6 +130,14 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jobservice.report.pl
 - **Jobs.cz** — HTML выдачи + страница вакансии. У вакансий на шаблонах работодателей
   (`*.jobs.cz/detail-pozice`) текст рендерится JavaScript'ом, поэтому для них сохраняется
   только краткое описание из `og:description`, а `description_html` пустой.
+
+- **JenPráce.cz** — HTML выдачи + данные JobPosting со страницы вакансии (один раз для каждой
+  новой). Ключевое слово, совпадающее с профессией сайта (`AI Engineer`, `Tester`,
+  `Náborář`), ищется как профессия, остальные — свободным текстом. Сайт добивает выдачу до 100
+  карточек посторонними вакансиями («Podívejte se i na jiné nabídky…») и своей рекламой: они
+  отбрасываются. Отдельного поиска удалёнки нет. Свои ключевые слова: `JOBS_JENPRACE_KEYWORDS`
+  (по умолчанию `JOBS_KEYWORDS`). robots.txt и условия сайта сбор не запрещают (проверено
+  2026-12-19); пауза 2 с между запросами.
 
 ## Новые источники (NoFluffJobs, EU Remote Jobs, Next Level Jobs)
 

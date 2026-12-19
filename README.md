@@ -5,7 +5,8 @@
 English · [Русский](README.ru.md)
 
 A personal job-search pipeline for the Czech market. It collects job ads from
-[Jobs.cz](https://www.jobs.cz) and [StartupJobs.cz](https://www.startupjobs.cz) into SQLite,
+[Jobs.cz](https://www.jobs.cz), [StartupJobs.cz](https://www.startupjobs.cz),
+[JenPráce.cz](https://www.jenprace.cz) and other boards into SQLite,
 drops ads that clearly do not fit, and serves a local page where I review each ad and decide:
 apply, later or skip.
 
@@ -59,6 +60,12 @@ apply, later or skip.
   experience level. At most `JOBS_NEXTLEVELJOBS_MAX_PAGES` pages per run.
 - Vacancies from these three sites go to the Czech tab, or to the Ukrainian one when the job is
   in Ukraine or only for people living there.
+- **JenPráce.cz:** search-result HTML, then the schema.org JobPosting data of each new ad page.
+  A keyword that matches one of the site's profession names (`AI Engineer`, `Tester`) is
+  searched as that profession, other keywords as free text. Result pages are padded to 100 cards
+  with unrelated ads and the site's own adverts; both are dropped. There is no remote-only
+  search. Own keywords: `JOBS_JENPRACE_KEYWORDS` (default `JOBS_KEYWORDS`). Neither robots.txt
+  nor the user terms forbid collection (checked 2026-12-19); 2 s between requests.
 - **Jobs.cz:** search-result HTML, then each ad page (JSON-LD where available). Ads on
   employer-branded templates (`*.jobs.cz/detail-pozice`) are rendered by JavaScript, so only the
   short `og:description` summary is stored for them.
