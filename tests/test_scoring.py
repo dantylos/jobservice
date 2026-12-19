@@ -256,7 +256,9 @@ def test_czech_hash_is_unchanged_by_the_ua_rules():
     import hashlib
 
     row = _ua_row(market="cz", applicant_location=None)
-    legacy = hashlib.sha256("\x00".join(("1", PROFILE, "QA", "Шукаємо QA")).encode())
+    legacy = hashlib.sha256(
+        "\x00".join((scoring.PROMPT_VERSION, PROFILE, "QA", "Шукаємо QA")).encode()
+    )
     assert scoring.input_hash(row, PROFILE) == legacy.hexdigest()[:16]  # no Czech re-scoring
     assert scoring.input_hash(_ua_row(), PROFILE) != scoring.input_hash(row, PROFILE)
     assert scoring.system_prompt(row) == scoring.SYSTEM_PROMPT
@@ -264,7 +266,7 @@ def test_czech_hash_is_unchanged_by_the_ua_rules():
 
 def test_ua_prompt_asks_about_ukraine_only_without_penalty():
     row = _ua_row()
-    assert scoring.prompt_version(row) == "1+ua2"
+    assert scoring.prompt_version(row) == f"{scoring.PROMPT_VERSION}+ua2"
     assert "ukraine_only" in scoring.schema(row)["required"]
     assert "ukraine_only" not in scoring.schema(_ua_row(market="cz"))["properties"]
     system = scoring.system_prompt(row)
@@ -290,8 +292,8 @@ def test_score_pending_uses_ua_prompt_and_stores_its_version(conn):
     )  # newest (UA) first
     stored = dict(conn.execute("SELECT vacancy_id, prompt_version FROM scores").fetchall())
     ua_id = conn.execute("SELECT id FROM vacancies WHERE market = 'ua'").fetchone()[0]
-    assert stored[ua_id] == "1+ua2"
-    assert {v for k, v in stored.items() if k != ua_id} == {"1"}
+    assert stored[ua_id] == f"{scoring.PROMPT_VERSION}+ua2"
+    assert {v for k, v in stored.items() if k != ua_id} == {scoring.PROMPT_VERSION}
     assert sum("ФОП" in s for s in systems) == 1
     assert scoring.pending(conn, PROFILE) == []  # nothing left: hashes match the versions
     flags = dict(conn.execute("SELECT vacancy_id, ukraine_only FROM scores").fetchall())

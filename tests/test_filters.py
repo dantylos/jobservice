@@ -287,14 +287,14 @@ def test_apply_filters_uses_scores_and_hard_reasons_win():
 @pytest.mark.parametrize(
     ("market", "eur", "rejected"),
     [
-        ("ua", 1200, False),  # above the Ukrainian minimum (1000)
-        ("ua", 900, True),
+        ("ua", 1600, False),  # above the Ukrainian minimum (1500)
+        ("ua", 1200, True),
         ("cz", 1200, True),  # below the Czech minimum (1500)
         (None, 1200, True),  # rows without the column count as Czech
     ],
 )
 def test_salary_minimum_depends_on_market(market, eur, rejected):
-    cfg = FilterConfig(min_salary_eur=1500, min_salary_eur_ua=1000)
+    cfg = FilterConfig(min_salary_eur=1500, min_salary_eur_ua=1500)
     r = row(salary_max=eur, salary_currency="EUR", salary_period="month")
     if market:
         r["market"] = market
@@ -304,4 +304,12 @@ def test_salary_minimum_depends_on_market(market, eur, rejected):
 def test_ua_salary_minimum_from_env():
     assert FilterConfig.from_env({"JOBS_MIN_SALARY_EUR_UA": "800"}).min_salary_eur_ua == 800
     assert FilterConfig.from_env({"JOBS_MIN_SALARY_EUR_UA": ""}).min_salary_eur_ua is None
-    assert FilterConfig.from_env({}).min_salary_eur_ua == 1000
+    assert FilterConfig.from_env({}).min_salary_eur_ua == 1500
+
+
+def test_ua_default_minimum_is_1500():
+    cfg = FilterConfig()
+    ua = {**row(salary_max=1650, salary_currency="USD", salary_period="month"), "market": "ua"}
+    assert check_salary(ua, cfg) is None  # $1650 = 1500 €
+    ua["salary_max"] = 1600  # $1600 = 1455 €
+    assert check_salary(ua, cfg) == "Зарплата до 1 455 €/мес"

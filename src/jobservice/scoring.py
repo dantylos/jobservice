@@ -17,7 +17,7 @@ from jobservice.filters import SCORE_REASON
 log = logging.getLogger(__name__)
 
 # Bump when the prompt or schema changes: stored scores with another version get redone.
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "2"
 # Extra rules for the Ukrainian remote market. Versioned separately, so changing them re-scores
 # only Ukrainian vacancies; Czech ones keep their hash and are not re-scored.
 UA_PROMPT_VERSION = "ua2"
@@ -60,8 +60,13 @@ automation; "hr" = recruiting, talent acquisition and HR.
 Scoring, 0-100 per track:
 - 0-10: the ad is not this kind of role at all (e.g. a sales job scores 0-10 on every track).
 - Judge required experience, seniority, languages and skills against the profile. The candidate
-  is a 2026 graduate with ~6 months of freelance work, so be strict:
-  * the ad asks for 2+ years of experience in the role, or a senior/lead level: at most 35;
+  is a 2026 graduate. For the "qa" track they have ~2.5 years of part-time remote software testing
+  (web, REST API, Postman, TypeScript, SQL); for "ai" and "hr" only ~6 months of freelance work.
+  Be strict:
+  * "qa": the ad asks for 3+ years of testing experience, or a senior/lead level: at most 35;
+    up to 2 years of testing experience is a fair match;
+  * "ai" / "hr": the ad asks for 2+ years of experience in the role, or a senior/lead level:
+    at most 35;
   * Czech required at a fluent, native or "very good" level: at most 30 (their Czech is A2-B1);
   * another language they lack is required (e.g. German): at most 15.
 - Reward ads open to juniors, graduates or career changers, English-speaking teams, and skills

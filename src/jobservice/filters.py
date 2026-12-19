@@ -25,7 +25,7 @@ class FilterConfig:
     city: str | None = "Praha"
     allow_remote: bool = True
     min_salary_eur: float | None = 1500
-    min_salary_eur_ua: float | None = 1000  # Ukrainian remote market
+    min_salary_eur_ua: float | None = 1500  # Ukrainian remote market
     eur_czk: float = 24.4
     eur_usd: float = 1.10  # ECB reference rate on 2026-11-26: 1.0975
     # Languages the candidate can work in; anything else explicitly required rejects.
@@ -122,7 +122,7 @@ def check_salary(row: Mapping, cfg: FilterConfig) -> str | None:
     if not top:
         return None
     eur = monthly_eur(top, row["salary_currency"], row["salary_period"], cfg.eur_czk, cfg.eur_usd)
-    if eur is not None and round(eur, 2) < minimum:  # $1100 / 1.1 must not fall below 1000
+    if eur is not None and round(eur, 2) < minimum:  # $1650 / 1.1 must not fall below 1500
         return f"Зарплата до {eur:,.0f} €/мес".replace(",", " ")
     return None
 
