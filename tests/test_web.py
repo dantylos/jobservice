@@ -371,3 +371,10 @@ def test_city_field_only_on_czech_tab(app):
     app, _ = app
     assert 'placeholder="Город"' in request(app, "GET", "/")[2]
     assert 'placeholder="Город"' not in request(app, "GET", "/", "market=ua")[2]
+
+
+def test_every_source_has_a_label():
+    from jobservice.sources import SOURCES
+    from jobservice.web import SOURCE_LABELS
+
+    assert set(SOURCES) <= set(SOURCE_LABELS)

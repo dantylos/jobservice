@@ -35,6 +35,7 @@ _MODES = {"remote": "удалённо", "hybrid": "гибрид", "onsite": "в 
 SOURCE_LABELS = {
     "jobscz": "Jobs.cz",
     "startupjobs": "StartupJobs",
+    "jenprace": "JenPráce",
     "dou": "DOU.ua",
     "djinni": "Djinni",
     "nofluffjobs": "NoFluffJobs",
