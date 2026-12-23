@@ -139,7 +139,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jobservice.report.pl
   (по умолчанию `JOBS_KEYWORDS`). robots.txt и условия сайта сбор не запрещают (проверено
   2026-12-19); пауза 2 с между запросами.
 
-## Новые источники (NoFluffJobs, EU Remote Jobs, Next Level Jobs)
+## Новые источники (NoFluffJobs, EU Remote Jobs, Next Level Jobs, We Work Remotely, Remote OK)
 
 - **NoFluffJobs** — RSS-лента всех вакансий; открываются только те, где в ссылке Прага или
   remote и в названии нет senior (данные JobPosting со страницы).
@@ -148,6 +148,11 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jobservice.report.pl
   Не больше `JOBS_EUREMOTEJOBS_MAX_PAGES` страниц за запуск.
 - **Next Level Jobs** — карта сайта вакансий, уровень берётся со страницы. Не больше
   `JOBS_NEXTLEVELJOBS_MAX_PAGES` страниц за запуск: первые запуски догоняют несколько дней.
+
+- **We Work Remotely** — публичная RSS-лента (последние ~100 вакансий с описанием, один запрос
+  за запуск). Пройдёт ли вакансия, решают страны или регион, откуда можно работать.
+- **Remote OK** — публичный JSON API (последние ~100 вакансий, один запрос за запуск). Условия
+  API: ссылаться на Remote OK как на источник; страница проверки ведёт на remoteok.com.
 
 EU Remote Jobs и Next Level Jobs по умолчанию выключены (медленные, подходящих junior почти
 нет); вручную: `uv run jobservice collect --source euremotejobs`.

@@ -58,7 +58,12 @@ apply, later or skip.
   job search only, at my own risk.
 - **Next Level Jobs:** the job sitemap; each new page is opened once for its JobPosting data and
   experience level. At most `JOBS_NEXTLEVELJOBS_MAX_PAGES` pages per run.
-- Vacancies from these three sites go to the Czech tab, or to the Ukrainian one when the job is
+- **We Work Remotely:** its public RSS feed (latest ~100 listings with descriptions, one request
+  per run). The applicant countries or region decide whether a listing is open to Czechia.
+- **Remote OK:** its public JSON API (latest ~100 listings, one request per run). The API terms
+  ask to link back and name Remote OK as the source; the review page links each listing to
+  remoteok.com.
+- Vacancies from these five sites go to the Czech tab, or to the Ukrainian one when the job is
   in Ukraine or only for people living there.
 - **JenPráce.cz:** search-result HTML, then the schema.org JobPosting data of each new ad page.
   A keyword that matches one of the site's profession names (`AI Engineer`, `Tester`) is
@@ -105,6 +110,7 @@ every push.
 - [x] Local review page
 - [x] NoFluffJobs (EU Remote Jobs and Next Level Jobs are off by default: slow, few junior fits;
   `jobservice collect --source euremotejobs` still runs them)
+- [x] We Work Remotely (RSS) and Remote OK (API)
 - [ ] More sources: Prace.cz, e-mail job alerts
 - [x] LLM scoring of each ad against my profile, with "why it fits / what is missing"
 - [ ] Tailored CV (DOCX + PDF) and cover letter for approved ads

@@ -198,4 +198,13 @@ def test_titles_are_unescaped():
 
 def test_slow_sites_are_off_by_default():
     enabled = {n for n, cls in SOURCES.items() if cls.enabled}
-    assert enabled == {"jobscz", "startupjobs", "jenprace", "dou", "djinni", "nofluffjobs"}
+    assert enabled == {
+        "jobscz",
+        "startupjobs",
+        "jenprace",
+        "dou",
+        "djinni",
+        "nofluffjobs",
+        "weworkremotely",
+        "remoteok",
+    }

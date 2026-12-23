@@ -41,6 +41,8 @@ SOURCE_LABELS = {
     "nofluffjobs": "NoFluffJobs",
     "euremotejobs": "EU Remote Jobs",
     "nextleveljobs": "Next Level Jobs",
+    "weworkremotely": "We Work Remotely",
+    "remoteok": "Remote OK",
 }
 TRACK_LABELS = {"ai": "AI", "qa": "QA", "hr": "HR"}
 BARRIER_LABELS = {"low": "низкий порог", "medium": "средний порог", "high": "высокий порог"}
