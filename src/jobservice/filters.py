@@ -307,15 +307,23 @@ def apply_filters(conn: sqlite3.Connection, cfg: FilterConfig) -> dict[str, int]
     ).fetchall()
     reasons = {r["id"]: evaluate(r, cfg) for r in rows}
 
-    # Duplicates: keep one per (title, company). Prefer one you already decided on,
-    # then the longest description, then the oldest record.
+    # Duplicates: keep one per (title, company). Prefer one you already decided on, then one in
+    # the right place (the Brno copy must not hide the Prague one), then the longest
+    # description, then the oldest record.
     groups: dict[str, list] = {}
     for r in rows:
         groups.setdefault(dedup_key(r), []).append(r)
     for group in groups.values():
         if len(group) < 2:
             continue
-        group.sort(key=lambda r: (r["status"] == "new", -len(r["description_text"] or ""), r["id"]))
+        group.sort(
+            key=lambda r: (
+                r["status"] == "new",
+                check_location(r, cfg) is not None,
+                -len(r["description_text"] or ""),
+                r["id"],
+            )
+        )
         keep = group[0]["id"]
         for r in group[1:]:
             reasons[r["id"]] = reasons[r["id"]] or f"Дубль #{keep}"

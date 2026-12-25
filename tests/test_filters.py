@@ -202,6 +202,16 @@ def test_apply_filters_end_to_end():
     assert conn.execute("SELECT filter_reason FROM vacancies WHERE id = 4").fetchone()[0] is None
 
 
+def test_duplicate_in_another_city_does_not_hide_the_prague_one():
+    conn = db.connect(":memory:")
+    for ext, city, text in (("1", "Brno", "a much longer description"), ("2", "Praha", "short")):
+        db.upsert(conn, Vacancy(source="jobscz", external_id=ext, url=f"u/{ext}", title="Tester",
+                                company="Acme", city=city, description_text=text))  # fmt: skip
+    apply_filters(conn, CFG)
+    reasons = {r["id"]: r["filter_reason"] for r in conn.execute("SELECT * FROM vacancies")}
+    assert reasons == {1: "Место: Brno", 2: None}
+
+
 @pytest.mark.parametrize(
     ("title", "expected"),
     [
