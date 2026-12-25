@@ -27,6 +27,7 @@ from selectolax.lexbor import LexborHTMLParser
 from jobservice import places
 from jobservice.http import HttpClient
 from jobservice.models import SearchFilter, Vacancy
+from jobservice.sources.base import SearchGuard
 from jobservice.text import clean, html_to_text, parse_czech_date
 
 log = logging.getLogger(__name__)
@@ -174,12 +175,16 @@ class JenPrace:
             log.warning("jenprace: city %r not found, searching the whole country", flt.city)
         seen: set[str] = set()
         failures = 0
+        guard = SearchGuard(self.name)
         for keyword in keywords:
             term = profession_id(keyword, self._autocomplete("professions", keyword)) or keyword
             for page in range(1, flt.max_pages + 1):
                 url = search_url(term, loc, page)
                 log.info("jenprace: %s (%s)", url, keyword)
-                cards, has_next = parse_search(self.http.get(url).text, page)
+                with guard:
+                    cards, has_next = parse_search(self.http.get(url).text, page)
+                if guard.failed:
+                    break  # go on with the next keyword
                 for card in cards:
                     if card.id in seen:
                         continue

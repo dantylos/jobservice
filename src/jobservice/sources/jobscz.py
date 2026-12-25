@@ -19,6 +19,7 @@ from selectolax.lexbor import LexborHTMLParser
 
 from jobservice.http import HttpClient
 from jobservice.models import SearchFilter, Vacancy
+from jobservice.sources.base import SearchGuard
 from jobservice.text import clean, html_to_text, parse_czech_date, slugify
 
 log = logging.getLogger(__name__)
@@ -138,6 +139,7 @@ class JobsCz:
 
     def collect(self, flt: SearchFilter, skip_detail: set[str]) -> Iterator[Vacancy]:
         seen: set[str] = set()
+        guard = SearchGuard(self.name)
         # Jobs.cz has no URL filter for remote work, so the remote pass searches the
         # whole country and keeps only cards tagged as mostly-remote.
         passes = [(flt.city, False)]
@@ -148,7 +150,10 @@ class JobsCz:
                 for page in range(1, flt.max_pages + 1):
                     url = search_url(keyword, city, page)
                     log.info("jobs.cz: %s", url)
-                    cards, has_next = parse_search(self.http.get(url).text, page)
+                    with guard:
+                        cards, has_next = parse_search(self.http.get(url).text, page)
+                    if guard.failed:
+                        break  # go on with the next search
                     for card in cards:
                         if card.id in seen or (remote_only and card.work_mode != "remote"):
                             continue

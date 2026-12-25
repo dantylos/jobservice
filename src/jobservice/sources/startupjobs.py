@@ -5,6 +5,7 @@ from collections.abc import Iterator
 
 from jobservice.http import HttpClient
 from jobservice.models import SearchFilter, Vacancy
+from jobservice.sources.base import SearchGuard
 from jobservice.text import html_to_text
 
 log = logging.getLogger(__name__)
@@ -97,17 +98,21 @@ class StartupJobs:
                 bodies.append({"locationPreferences": ["remote"]})
 
         seen: set[str] = set()
+        guard = SearchGuard(self.name)
         for keyword in flt.keywords:
             for body in bodies:
                 for page in range(1, flt.max_pages + 1):
                     log.info("startupjobs: query=%r %s page=%d", keyword, body or "", page)
-                    resp = self.http.post(
-                        f"{API}/search-offers",
-                        params={"page": page},
-                        json={**body, "query": keyword},
-                        headers=_HEADERS,
-                    )
-                    items, has_next = parse_search(resp.json())
+                    with guard:
+                        resp = self.http.post(
+                            f"{API}/search-offers",
+                            params={"page": page},
+                            json={**body, "query": keyword},
+                            headers=_HEADERS,
+                        )
+                        items, has_next = parse_search(resp.json())
+                    if guard.failed:
+                        break  # go on with the next search
                     for item in items:
                         v = card_to_vacancy(item)
                         if v.external_id in seen:
