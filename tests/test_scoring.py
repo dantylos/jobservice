@@ -70,8 +70,9 @@ def test_vacancy_prompt_contains_profile_ad_and_metadata(conn):
     conn.execute("UPDATE vacancies SET salary_min = 40000, salary_currency = 'CZK', "
                  "salary_period = 'month', languages = 'czech:native' WHERE id = 1")  # fmt: skip
     row = db.get_vacancy(conn, 1)
-    prompt = scoring.vacancy_prompt(row, PROFILE)
-    assert PROFILE in prompt
+    prompt = scoring.vacancy_prompt(row)
+    assert PROFILE not in prompt  # it goes into the cached system prompt
+    assert f"<candidate_profile>\n{PROFILE}\n" in scoring.with_profile("rules", PROFILE)
     assert "title: QA Tester" in prompt
     assert "40000.0-? CZK per month" in prompt
     assert "czech:native" in prompt
@@ -80,7 +81,7 @@ def test_vacancy_prompt_contains_profile_ad_and_metadata(conn):
 
 def test_vacancy_prompt_truncates_long_description(conn):
     conn.execute("UPDATE vacancies SET description_text = ? WHERE id = 1", ("x" * 20_000,))
-    prompt = scoring.vacancy_prompt(db.get_vacancy(conn, 1), PROFILE)
+    prompt = scoring.vacancy_prompt(db.get_vacancy(conn, 1))
     assert prompt.count("x") <= scoring.MAX_DESCRIPTION_CHARS + 10
 
 
@@ -148,6 +149,9 @@ def test_command_has_no_tools_and_optional_model():
     assert json.loads(cmd[cmd.index("--json-schema") + 1]) == {"type": "object"}
     assert "--model" not in cmd
     assert "--effort" not in cmd
+    # nothing from the user's own Claude Code setup may inflate the calls
+    assert cmd[cmd.index("--setting-sources") + 1] == ""
+    assert "--disable-slash-commands" in cmd and "--strict-mcp-config" in cmd
     cmd = scoring.ClaudeCodeRunner(model="sonnet", effort="medium").command("sys", {})
     assert cmd[cmd.index("--model") + 1] == "sonnet"
     assert cmd[cmd.index("--effort") + 1] == "medium"
@@ -158,6 +162,9 @@ def test_parse_output_success():
     out = {"is_error": False, "structured_output": GOOD, "modelUsage": {"claude-x": {}}}
     assert r.parse_output(0, json.dumps(out), "") == GOOD
     assert r.model_used == "claude-x"
+    out["modelUsage"] = {"helper": {"outputTokens": 5}, "main": {"outputTokens": 500}}
+    r.parse_output(0, json.dumps(out), "")
+    assert r.model_used == "main"
 
 
 @pytest.mark.parametrize(
@@ -182,6 +189,18 @@ def test_runner_reads_model_from_env(monkeypatch):
     monkeypatch.setenv("JOBS_SCORE_MODEL", "")
     monkeypatch.setenv("JOBS_SCORE_EFFORT", "")
     assert (scoring.runner_from_env().model, scoring.runner_from_env().effort) == (None, None)
+
+
+def test_pitch_runner_has_its_own_settings_or_the_scoring_ones(monkeypatch):
+    for name in ("JOBS_PITCH_MODEL", "JOBS_PITCH_EFFORT", "JOBS_SCORE_EFFORT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("JOBS_SCORE_MODEL", "opus")
+    assert scoring.runner_from_env("PITCH").model == "opus"
+    monkeypatch.setenv("JOBS_PITCH_MODEL", "sonnet")
+    monkeypatch.setenv("JOBS_PITCH_EFFORT", "high")
+    pitch = scoring.runner_from_env("PITCH")
+    assert (pitch.model, pitch.effort) == ("sonnet", "high")
+    assert scoring.runner_from_env().model == "opus"
 
 
 def test_load_profile_rejects_empty(tmp_path):
@@ -272,9 +291,7 @@ def test_ua_prompt_asks_about_ukraine_only_without_penalty():
     system = scoring.system_prompt(row)
     assert system.startswith(scoring.SYSTEM_PROMPT) and "ФОП" in system
     assert "Do not lower the scores" in system
-    assert "applicants must live in (stated by the job board): UA" in scoring.vacancy_prompt(
-        row, PROFILE
-    )
+    assert "applicants must live in (stated by the job board): UA" in scoring.vacancy_prompt(row)
 
 
 def test_score_pending_uses_ua_prompt_and_stores_its_version(conn):
@@ -295,6 +312,7 @@ def test_score_pending_uses_ua_prompt_and_stores_its_version(conn):
     assert stored[ua_id] == f"{scoring.PROMPT_VERSION}+ua2"
     assert {v for k, v in stored.items() if k != ua_id} == {scoring.PROMPT_VERSION}
     assert sum("ФОП" in s for s in systems) == 1
+    assert all(PROFILE in s for s in systems)
     assert scoring.pending(conn, PROFILE) == []  # nothing left: hashes match the versions
     flags = dict(conn.execute("SELECT vacancy_id, ukraine_only FROM scores").fetchall())
     assert flags[ua_id] == "likely"

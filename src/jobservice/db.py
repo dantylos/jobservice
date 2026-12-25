@@ -50,6 +50,21 @@ CREATE TABLE IF NOT EXISTS pitches (
     input_hash     TEXT NOT NULL,
     created_at     TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS applications (
+    vacancy_id INTEGER PRIMARY KEY REFERENCES vacancies (id) ON DELETE CASCADE,
+    channel    TEXT NOT NULL,
+    sent_at    TEXT NOT NULL,
+    note       TEXT
+);
+CREATE TABLE IF NOT EXISTS drafts (
+    vacancy_id INTEGER PRIMARY KEY REFERENCES vacancies (id) ON DELETE CASCADE,
+    state      TEXT NOT NULL,
+    channel    TEXT,
+    url        TEXT,
+    cv         TEXT,
+    note       TEXT,
+    checked_at TEXT NOT NULL
+);
 """
 
 _FIELDS = [f.name for f in fields(Vacancy)]
@@ -147,7 +162,11 @@ def _now() -> str:
 
 # Pseudo-status for the list view: still "new", but rejected by the hard filters.
 FILTERED = "filtered"
-VIEWS = (*STATUSES, FILTERED)
+# Pseudo-status: chosen ("apply") and the application was really sent (table `applications`).
+APPLIED = "applied"
+VIEWS = (*STATUSES, FILTERED, APPLIED)
+# How an application was sent: the job board's form, e-mail, the company's own site.
+CHANNELS = ("board", "email", "company")
 
 
 @dataclass(slots=True)
@@ -183,14 +202,18 @@ def _where(f: Filters, *, with_status: bool = True) -> tuple[str, list]:
     return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
 
 
+_SENT = "id IN (SELECT vacancy_id FROM applications)"
 # "new" hides filtered vacancies; decided ones show regardless of filters.
 _STATUS_SQL = {
     "new": "status = 'new' AND filter_reason IS NULL",
     FILTERED: "status = 'new' AND filter_reason IS NOT NULL",
-    **{s: f"status = '{s}'" for s in STATUSES if s != "new"},
+    "apply": f"status = 'apply' AND NOT {_SENT}",
+    APPLIED: f"status = 'apply' AND {_SENT}",
+    **{s: f"status = '{s}'" for s in ("later", "skip")},
 }
 _VIEW_SQL = (
-    f"CASE WHEN status = 'new' AND filter_reason IS NOT NULL THEN '{FILTERED}' ELSE status END"
+    f"CASE WHEN {_STATUS_SQL[FILTERED]} THEN '{FILTERED}' "
+    f"WHEN {_STATUS_SQL[APPLIED]} THEN '{APPLIED}' ELSE status END"
 )
 
 # Newest first; vacancies without a date go last. published_at mixes dates and
@@ -214,13 +237,14 @@ SORTS = {
 
 _FROM = " FROM vacancies LEFT JOIN scores ON scores.vacancy_id = vacancies.id"
 _SCORE_COLUMNS = "score, best_track, score_ai, score_qa, score_hr, entry_barrier"
+_SENT_AT = "(SELECT sent_at FROM applications WHERE vacancy_id = vacancies.id) AS sent_at"
 
 
 def list_vacancies(conn: sqlite3.Connection, f: Filters, limit: int = 500) -> list[sqlite3.Row]:
     where, params = _where(f)
     sql = (
         "SELECT id, source, title, company, city, published_at, published_raw, status, "
-        f"status_reason, filter_reason, applicant_location, {_SCORE_COLUMNS}"
+        f"status_reason, filter_reason, applicant_location, {_SCORE_COLUMNS}, {_SENT_AT}"
         + _FROM
         + where
         + SORTS.get(f.sort, _ORDER)
@@ -256,7 +280,7 @@ def filter_reason_counts(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 def get_vacancy(conn: sqlite3.Connection, vacancy_id: int) -> sqlite3.Row | None:
-    sql = f"SELECT vacancies.*, {_SCORE_COLUMNS}, fits, gaps" + _FROM + " WHERE id = ?"
+    sql = f"SELECT vacancies.*, {_SCORE_COLUMNS}, fits, gaps, {_SENT_AT}" + _FROM + " WHERE id = ?"
     return conn.execute(sql, (vacancy_id,)).fetchone()
 
 
@@ -279,3 +303,41 @@ def set_status(
         (status, reason or None, _now(), vacancy_id),
     )
     conn.commit()
+
+
+# --- sent applications -------------------------------------------------------------------------
+
+
+def mark_applied(
+    conn: sqlite3.Connection, vacancy_id: int, channel: str, note: str | None = None
+) -> None:
+    """Record that the application was sent (now). Marking it again keeps the first date."""
+    if channel not in CHANNELS:
+        raise ValueError(f"unknown channel {channel!r}")
+    conn.execute(
+        "INSERT INTO applications (vacancy_id, channel, sent_at, note) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT (vacancy_id) DO UPDATE SET channel = excluded.channel, note = excluded.note",
+        (vacancy_id, channel, _now(), note or None),
+    )
+    conn.execute(
+        "UPDATE vacancies SET status = 'apply', status_at = COALESCE(status_at, ?) WHERE id = ?",
+        (_now(), vacancy_id),
+    )
+    conn.commit()
+
+
+def unmark_applied(conn: sqlite3.Connection, vacancy_id: int) -> None:
+    conn.execute("DELETE FROM applications WHERE vacancy_id = ?", (vacancy_id,))
+    conn.commit()
+
+
+def list_applied(conn: sqlite3.Connection, q: str | None = None) -> list[sqlite3.Row]:
+    """Every sent application from all markets, newest first."""
+    where, params = _where(Filters(status=APPLIED, q=q))
+    return conn.execute(
+        "SELECT id, title, company, city, url, source, market, status_reason, sent_at, channel, "
+        "note FROM vacancies JOIN applications ON applications.vacancy_id = vacancies.id"
+        + where
+        + " ORDER BY sent_at DESC, id DESC",
+        params,
+    ).fetchall()

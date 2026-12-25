@@ -15,10 +15,12 @@ class FakeRunner:
     def __init__(self, *outputs):
         self.outputs = list(outputs)
         self.prompts = []
+        self.systems = []
         self.model_used = "fake-model"
 
     def __call__(self, system, prompt, schema):
         self.prompts.append(prompt)
+        self.systems.append(system)
         out = self.outputs.pop(0)
         if isinstance(out, Exception):
             raise out
@@ -68,15 +70,37 @@ def test_parse_pitch_rejects(bad):
 def test_prompt_has_profile_ad_and_track_hint():
     row = {"title": "QA", "company": "Acme", "city": "Praha", "description_text": "ad text",
            "best_track": "qa"}  # fmt: skip
-    prompt = pitch.pitch_prompt(row, PROFILE)
-    assert PROFILE in prompt and "ad text" in prompt and "company: Acme" in prompt
+    prompt = pitch.pitch_prompt(row)
+    assert "ad text" in prompt and "company: Acme" in prompt
     assert "Best-fitting track by an earlier screening: qa" in prompt
-    assert "Best-fitting" not in pitch.pitch_prompt({**row, "best_track": None}, PROFILE)
+    assert "Best-fitting" not in pitch.pitch_prompt({**row, "best_track": None})
 
 
-def test_system_prompt_keeps_czech_level_honest():
-    assert "A2-B1" in pitch.SYSTEM_PROMPT
-    assert "Never invent facts" in pitch.SYSTEM_PROMPT
+@pytest.mark.parametrize("prompt", [pitch.ANSWER_PROMPT, pitch.LETTER_PROMPT])
+def test_both_prompts_keep_facts_and_czech_level_honest(prompt):
+    assert "B1" in prompt and "A2" not in prompt
+    assert "Never invent facts" in prompt
+
+
+def test_startupjobs_gets_a_form_answer_and_other_sites_a_letter(setup):
+    app, runner = make_app(setup, GOOD, GOOD)
+    request(app, "POST", "/v/1/pitch")
+    request(app, "POST", "/v/2/pitch")
+    answer, letter = runner.systems
+    assert "No greeting and no signature" in answer and "posunout" in answer
+    assert "Dobrý den," in letter and "S pozdravem" in letter and "posunout" not in letter
+    assert PROFILE in answer and PROFILE in letter
+
+
+def test_letter_written_for_an_old_profile_is_marked_stale(setup):
+    app, _ = make_app(setup, GOOD)
+    request(app, "POST", "/v/1/pitch")
+    assert "устарело" not in request(app, "GET", "/v/1")[2]
+    setup[1].write_text(PROFILE + "\nCzech B1")
+    _, _, html = request(app, "GET", "/v/1")
+    assert "устарело" in html and 'data-auto="0"' in html  # a hint, not a new paid call
+    request(app, "POST", "/v/1/applied", form={"channel": "board"})
+    assert "устарело" not in request(app, "GET", "/v/1")[2]  # sent: history
 
 
 def test_generate_endpoint_saves_and_returns_text(setup):
@@ -166,7 +190,7 @@ def test_ukrainian_and_russian_pitches_are_accepted(lang):
 def test_ua_market_hint_and_language_rules():
     row = {"title": "QA", "company": "UA", "city": None, "description_text": "Шукаємо QA",
            "best_track": "qa", "market": "ua"}  # fmt: skip
-    assert "Market: remote job from a Ukrainian job board." in pitch.pitch_prompt(row, PROFILE)
-    assert "Market:" not in pitch.pitch_prompt({**row, "market": "cz"}, PROFILE)
-    assert 'Ukrainian ad ->\n  Ukrainian ("uk")' in pitch.SYSTEM_PROMPT
-    assert "remotely from Prague" in pitch.SYSTEM_PROMPT
+    assert "Market: remote job from a Ukrainian job board." in pitch.pitch_prompt(row)
+    assert "Market:" not in pitch.pitch_prompt({**row, "market": "cz"})
+    assert 'Ukrainian ad ->\n  Ukrainian ("uk")' in pitch.LETTER_PROMPT
+    assert "remotely from Prague" in pitch.LETTER_PROMPT

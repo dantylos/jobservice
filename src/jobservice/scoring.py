@@ -67,7 +67,7 @@ Scoring, 0-100 per track:
     up to 2 years of testing experience is a fair match;
   * "ai" / "hr": the ad asks for 2+ years of experience in the role, or a senior/lead level:
     at most 35;
-  * Czech required at a fluent, native or "very good" level: at most 30 (their Czech is A2-B1);
+  * Czech required at a fluent, native or "very good" level: at most 30 (their Czech is B1);
   * another language they lack is required (e.g. German): at most 15.
 - Reward ads open to juniors, graduates or career changers, English-speaking teams, and skills
   the profile proves with real projects.
@@ -110,6 +110,12 @@ def prompt_version(row) -> str:
 
 def system_prompt(row) -> str:
     return SYSTEM_PROMPT + UA_ADDENDUM if is_ua(row) else SYSTEM_PROMPT
+
+
+def with_profile(system: str, profile: str) -> str:
+    """The profile goes into the system prompt: it is the same in every call, so the API serves
+    it from the prompt cache. In the user prompt it was paid for in full for every single ad."""
+    return f"{system}\n<candidate_profile>\n{profile.strip()}\n</candidate_profile>\n"
 
 
 def schema(row) -> dict:
@@ -160,7 +166,7 @@ def parse_score(data: dict, ua: bool = False) -> Score:
     )
 
 
-def vacancy_prompt(row: sqlite3.Row | dict, profile: str) -> str:
+def vacancy_prompt(row: sqlite3.Row | dict) -> str:
     salary = ""
     if row["salary_min"] or row["salary_max"]:
         salary = (
@@ -179,10 +185,7 @@ def vacancy_prompt(row: sqlite3.Row | dict, profile: str) -> str:
     }
     lines = [f"{k}: {v}" for k, v in meta.items() if v]
     description = (row["description_text"] or "")[:MAX_DESCRIPTION_CHARS]
-    return (
-        f"<candidate_profile>\n{profile.strip()}\n</candidate_profile>\n\n"
-        f"<job_ad>\n" + "\n".join(lines) + f"\n\n{description}\n</job_ad>"
-    )
+    return "<job_ad>\n" + "\n".join(lines) + f"\n\n{description}\n</job_ad>"
 
 
 def input_hash(row: sqlite3.Row | dict, profile: str) -> str:
@@ -224,6 +227,10 @@ class ClaudeCodeRunner:
             "--tools",
             "",
             "--strict-mcp-config",
+            # No user settings, plugins or skills: they added ~6,500 tokens to every call.
+            "--setting-sources",
+            "",
+            "--disable-slash-commands",
             "--no-session-persistence",
         ]
         if self.model:
@@ -254,16 +261,20 @@ class ClaudeCodeRunner:
             raise RuntimeError(f"claude error: {str(out.get('result'))[:300]}")
         if not isinstance(out.get("structured_output"), dict):
             raise RuntimeError(f"no structured output: {str(out.get('result'))[:300]}")
-        models = list(out.get("modelUsage") or {})
-        self.model_used = models[0] if models else self.model
+        # Claude Code may add a small helper call; the model that wrote the most did the work.
+        usage = out.get("modelUsage") or {}
+        self.model_used = max(
+            usage, key=lambda m: usage[m].get("outputTokens", 0), default=self.model
+        )
         return out["structured_output"]
 
 
-def runner_from_env() -> ClaudeCodeRunner:
-    """Used for both scoring and pitches."""
+def runner_from_env(task: str = "SCORE") -> ClaudeCodeRunner:
+    """Model and effort of one task ("SCORE", "PITCH"); a task without its own settings uses
+    the scoring ones."""
     return ClaudeCodeRunner(
-        model=os.getenv("JOBS_SCORE_MODEL") or None,
-        effort=os.getenv("JOBS_SCORE_EFFORT") or None,
+        model=os.getenv(f"JOBS_{task}_MODEL") or os.getenv("JOBS_SCORE_MODEL") or None,
+        effort=os.getenv(f"JOBS_{task}_EFFORT") or os.getenv("JOBS_SCORE_EFFORT") or None,
     )
 
 
@@ -338,7 +349,8 @@ def score_pending(
     streak = 0
     for row in todo:
         try:
-            out = runner(system_prompt(row), vacancy_prompt(row, profile), schema(row))
+            system = with_profile(system_prompt(row), profile)
+            out = runner(system, vacancy_prompt(row), schema(row))
             s = parse_score(out, ua=is_ua(row))
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             stats["failed"] += 1

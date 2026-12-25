@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 from datetime import date
 from html import escape
 from pathlib import Path
@@ -17,8 +18,9 @@ from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlencode, urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-from jobservice import db, pitch, scoring
-from jobservice.db import FILTERED, MARKETS, STATUSES, Filters
+from jobservice import apply, db, pitch, scoring
+from jobservice.db import APPLIED, CHANNELS, FILTERED, MARKETS, STATUSES, Filters
+from jobservice.http import HttpClient
 
 log = logging.getLogger(__name__)
 
@@ -28,7 +30,10 @@ STATUS_LABELS = {
     "later": "Позже",
     "skip": "Пропущенные",
     FILTERED: "Отсеянные",
+    APPLIED: "Отправлено",
 }
+TABS = ("new", "apply", APPLIED, "later", "skip", "all")
+CHANNEL_LABELS = {"board": "Форма на сайте вакансий", "email": "E-mail", "company": "Сайт компании"}
 MARKET_LABELS = {"cz": "Чехия", "ua": "Украина (remote)"}
 _PERIODS = {"month": "мес", "hour": "час", "day": "день", "year": "год", "week": "нед"}
 _MODES = {"remote": "удалённо", "hybrid": "гибрид", "onsite": "в офисе"}
@@ -55,6 +60,8 @@ SORT_LABELS = {
     "barrier": "По порогу входа",
 }
 
+MAX_EDITED_CHARS = 6000  # what the Jobs.cz form accepts
+
 Response = tuple[str, list[tuple[str, str]], bytes]
 
 
@@ -67,7 +74,7 @@ def filters_from(params: dict[str, list[str]], prefix: str = "") -> Filters:
     status = _first(params, prefix + "status") or "new"
     market = _first(params, prefix + "market")
     return Filters(
-        status=None if status == "all" else status if status in STATUSES else "new",
+        status=None if status == "all" else status if status in (*STATUSES, APPLIED) else "new",
         market=market if market in MARKETS else "cz",
         source=_first(params, prefix + "source"),
         city=_first(params, prefix + "city"),
@@ -132,12 +139,18 @@ def _score_block(v) -> str:
 PITCH_HEADINGS = {"startupjobs": "Jak mohu vaši firmu posunout vpřed?"}
 
 
-def _pitch_block(conn, v) -> str:
+def _pitch_block(conn, v, profile: str | None = None) -> str:
     """Ready-to-paste application text; generated on open (via JS) unless already stored."""
     stored = pitch.get_pitch(conn, v["id"])
-    auto = stored is None and _view(v) not in (FILTERED, "skip")
+    auto = stored is None and _view(v) not in (FILTERED, APPLIED, "skip")
     if stored:
         status = f"Готово · {stored['language'].upper()} · {_e(stored['created_at'][:10])}"
+        # A sent letter is history; any other one must match the current profile and rules.
+        if profile and _view(v) != APPLIED and stored["input_hash"] != pitch.input_hash(v, profile):
+            status += (
+                ' · <span class="warn">устарело: профиль, вакансия или правила изменились, '
+                "сгенерируйте заново</span>"
+            )
     elif auto:
         status = "Генерирую текст, 10–20 секунд…"
     else:
@@ -155,7 +168,97 @@ def _pitch_block(conn, v) -> str:
 
 
 def _view(row) -> str:
-    return FILTERED if row["status"] == "new" and row["filter_reason"] else row["status"]
+    if row["status"] == "new" and row["filter_reason"]:
+        return FILTERED
+    return APPLIED if row["status"] == "apply" and row["sent_at"] else row["status"]
+
+
+DRAFT_LABELS = {
+    apply.READY: "Готово к отправке",
+    apply.PROBLEM: "Нужно проверить",
+    apply.CLOSED: "Закрыта",
+}
+_DRAFT_ORDER = {apply.READY: 0, None: 1, apply.PROBLEM: 2, apply.CLOSED: 3}
+
+
+def _draft_line(d) -> str:
+    """'Готово к отправке · Сайт компании · CV-QA.pdf' for the list and the vacancy page."""
+    cv = Path(d["cv"]).name if d["cv"] else None
+    details = _meta(CHANNEL_LABELS.get(d["channel"]), cv, d["note"])
+    return (
+        f'<span class="d-{d["state"]}">{DRAFT_LABELS[d["state"]]}</span>'
+        f"{' · ' + details if details else ''}"
+    )
+
+
+def _draft_block(d) -> str:
+    if d is None:
+        return ""
+    # The address comes from a third-party page: never render "javascript:" and the like.
+    safe = urlsplit(d["url"] or "").scheme in ("http", "https", "mailto")
+    link = (
+        f' · <a href="{_e(d["url"])}" target="_blank" rel="noopener noreferrer">'
+        "Открыть форму отклика ↗</a>"
+        if safe
+        else ""
+    )
+    return f'<p class="draft">{_draft_line(d)}{link}</p>'
+
+
+def _prepare_block(f: Filters, drafts, run: dict) -> str:
+    """The "Автоподача" bar above the list of chosen vacancies."""
+    hidden = f'<input type="hidden" name="market" value="{_e(f.market)}">'
+    if run["running"]:
+        return (
+            '<section class="prep" id="prep" data-running="1"><b>Готовлю отклики…</b> '
+            f'<span class="meta" id="prep-count">{run["done"]} из {run["total"]}</span></section>'
+        )
+    closed = sum(d["state"] == apply.CLOSED for d in drafts)
+    skip = (
+        f'<form method="post" action="/closed">{hidden}'
+        f"<button>Убрать закрытые: {closed}</button></form>"
+        if closed
+        else ""
+    )
+    error = f'<span class="warn">Ошибка: {_e(run["error"])}</span>' if run["error"] else ""
+    return (
+        f'<section class="prep" id="prep"><form method="post" action="/prepare">{hidden}'
+        f'<button class="apply">Автоподача: подготовить отклики</button></form>{skip}{error}'
+        '<span class="meta">Проверит, открыты ли вакансии, подберёт резюме и напишет письма. '
+        "Ничего не отправляет.</span></section>"
+    )
+
+
+def _applied_block(v, hidden: str) -> str:
+    """Buttons that record a sent application, or its date with an undo button."""
+    action = f'<form class="sent" method="post" action="/v/{v["id"]}/applied">{hidden}'
+    if _view(v) == APPLIED:
+        return (
+            f"{action}<b>Отклик отправлен {_e(v['sent_at'][:10])}</b> "
+            '<button name="channel" value="">Отменить отметку</button></form>'
+        )
+    buttons = "".join(
+        f'<button name="channel" value="{c}">{CHANNEL_LABELS[c]}</button>' for c in CHANNELS
+    )
+    return f"{action}<b>Уже отправил отклик:</b> {buttons}</form>"
+
+
+def _applied_table(rows) -> str:
+    if not rows:
+        return '<p class="empty">Отправленных откликов пока нет.</p>'
+    body = "".join(
+        f'<tr><td class="d">{_e(r["sent_at"][:10])}</td>'
+        f'<td><a class="t" href="/v/{r["id"]}?status={APPLIED}">{_e(r["title"])}</a>'
+        f'<div class="meta">{_meta(r["note"] or r["status_reason"])}</div></td>'
+        f"<td>{_e(r['company'])}</td><td>{CHANNEL_LABELS.get(r['channel'], _e(r['channel']))}</td>"
+        f'<td><a href="{_e(r["url"])}" target="_blank" rel="noopener noreferrer">'
+        f"{_e(SOURCE_LABELS.get(r['source'], r['source']))} ↗</a></td></tr>"
+        for r in rows
+    )
+    return (
+        '<div class="wide"><table class="applied"><thead><tr><th>Дата</th><th>Вакансия</th>'
+        f"<th>Компания</th><th>Как</th><th>Сайт</th></tr></thead><tbody>{body}</tbody></table></div>"
+    )
 
 
 _MONTHS = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
@@ -270,6 +373,19 @@ kbd { font-size:11px; color:var(--muted); }
 .pitch textarea { width:100%; margin:8px 0; font:inherit; padding:10px; border-radius:8px;
   border:1px solid var(--line); background:var(--bg); color:var(--fg); resize:vertical; }
 .pitch-actions { display:flex; gap:8px; }
+.sent { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:0 0 24px; }
+.wide { overflow-x:auto; }
+.prep { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; margin:0 0 24px;
+  padding:14px 18px; border:1px solid var(--line); border-radius:10px; }
+.prep .apply { border-color:var(--apply); color:var(--apply); }
+.d-ready { color:var(--apply); font-weight:600; }
+.d-problem { color:var(--later); font-weight:600; }
+.d-closed { color:var(--skip); font-weight:600; }
+.applied { width:100%; border-collapse:collapse; font-size:14px; }
+.applied th { text-align:left; color:var(--muted); font-weight:500; }
+.applied th, .applied td { padding:10px 12px 10px 0; border-bottom:1px solid var(--line);
+  vertical-align:top; }
+.applied .t { font-weight:600; } .applied .d { white-space:nowrap; }
 """
 
 KEYS_JS = """
@@ -292,7 +408,26 @@ if (box) {
   function fit() { text.style.height = 'auto'; text.style.height = (text.scrollHeight + 2) + 'px'; }
   text.addEventListener('input', fit);
   fit();
+  // Own edits are saved as you type: the stored text is what gets sent.
+  let timer;
+  async function save() {
+    try {
+      const r = await fetch('/v/' + box.dataset.id + '/text', {method: 'POST',
+        body: new URLSearchParams({text: text.value})});
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || r.status);
+      status.textContent = 'Изменения сохранены';
+    } catch (e) {
+      status.textContent = 'Не сохранено: ' + e.message;
+    }
+  }
+  text.addEventListener('input', () => {
+    clearTimeout(timer);
+    status.textContent = 'Сохраняю…';
+    timer = setTimeout(save, 700);
+  });
   async function generate() {
+    clearTimeout(timer);
     regen.disabled = true;
     status.textContent = 'Генерирую текст, 10–20 секунд…';
     try {
@@ -320,6 +455,18 @@ if (box) {
 """
 
 
+PREPARE_JS = """
+const prep = document.getElementById('prep');
+if (prep && prep.dataset.running) {
+  const timer = setInterval(async () => {
+    const d = await (await fetch('/prepare')).json();
+    if (!d.running) { clearInterval(timer); location.reload(); return; }
+    document.getElementById('prep-count').textContent = d.done + ' из ' + d.total;
+  }, 1500);
+}
+"""
+
+
 def page(title: str, body: str, script: str = "") -> bytes:
     return (
         "<!doctype html><html lang=ru><head><meta charset=utf-8>"
@@ -329,7 +476,7 @@ def page(title: str, body: str, script: str = "") -> bytes:
     ).encode()
 
 
-def render_list(conn, f: Filters) -> bytes:
+def render_list(conn, f: Filters, run: dict | None = None) -> bytes:
     # Market tabs: the number is the new vacancies waiting for a decision there.
     waiting = db.market_counts(conn)
     # Switching market starts from its "new" list; only the sort order carries over.
@@ -340,10 +487,15 @@ def render_list(conn, f: Filters) -> bytes:
         for m in MARKETS
     )
     counts = db.status_counts(conn, f)
+    # Sent applications are one list for all markets, so its counter is not per market either.
+    applied = db.list_applied(conn, f.q if f.status == APPLIED else None)
     tabs = []
     # Vacancies rejected by the filters are not shown at all (they stay in the database).
-    for key in (*STATUSES, "all"):
-        n = sum(counts[s] for s in STATUSES) if key == "all" else counts[key]
+    for key in TABS:
+        if key == "all":
+            n = sum(counts[s] for s in (*STATUSES, APPLIED))
+        else:
+            n = len(applied) if key == APPLIED else counts[key]
         label = "Все" if key == "all" else STATUS_LABELS[key]
         on = " on" if (f.status or "all") == key else ""
         tabs.append(
@@ -374,7 +526,12 @@ def render_list(conn, f: Filters) -> bytes:
         "<button>Найти</button></form>"
     )
 
-    rows = db.list_vacancies(conn, f)
+    rows = [] if f.status == APPLIED else db.list_vacancies(conn, f)
+    drafts = apply.drafts(conn) if f.status == "apply" else {}
+    if drafts:  # ready ones first, closed ones last; the chosen order within each group
+        rows.sort(
+            key=lambda r: _DRAFT_ORDER[drafts[r["id"]]["state"] if r["id"] in drafts else None]
+        )
     items = []
     for r in rows:
         badge = ""
@@ -387,19 +544,30 @@ def render_list(conn, f: Filters) -> bytes:
             meta += " · " + _location(r["applicant_location"])
         items.append(
             f'<li><a class="t" href="/v/{r["id"]}?{filters_qs(f)}">{_e(r["title"])}</a>'
-            f'{_score_badge(r, f.sort)}{badge}<div class="meta">{meta}</div></li>'
+            f'{_score_badge(r, f.sort)}{badge}<div class="meta">{meta}</div>'
+            + (
+                f'<div class="meta">{_draft_line(drafts[r["id"]])}</div>'
+                if r["id"] in drafts
+                else ""
+            )
+            + "</li>"
         )
     listing = (
         f'<ul class="list">{"".join(items)}</ul>'
         if items
         else ('<p class="empty">Ничего не найдено.</p>')
     )
+    if f.status == APPLIED:
+        filters, listing = "", _applied_table(applied)
+    elif f.status == "apply" and rows:
+        shown = [drafts[r["id"]] for r in rows if r["id"] in drafts]
+        filters = _prepare_block(f, shown, run or IDLE) + filters
     return page("Вакансии", f'<h1 class="top"><a href="/">Вакансии</a></h1>'
                 f'<nav class="tabs markets">{markets}</nav><nav class="tabs">'
-                f'{"".join(tabs)}</nav>{filters}{listing}')  # fmt: skip
+                f'{"".join(tabs)}</nav>{filters}{listing}', PREPARE_JS)  # fmt: skip
 
 
-def render_detail(conn, vacancy_id: int, f: Filters) -> bytes | None:
+def render_detail(conn, vacancy_id: int, f: Filters, profile: str | None = None) -> bytes | None:
     v = db.get_vacancy(conn, vacancy_id)
     if v is None:
         return None
@@ -412,8 +580,7 @@ def render_detail(conn, vacancy_id: int, f: Filters) -> bytes | None:
     elif v["status"] != "new":
         reason = f": {_e(v['status_reason'])}" if v["status_reason"] else ""
         status = (
-            f'<p><span class="badge s-{v["status"]}">{STATUS_LABELS[v["status"]]}</span>'
-            f"{reason}</p>"
+            f'<p><span class="badge s-{v["status"]}">{STATUS_LABELS[_view(v)]}</span>{reason}</p>'
         )
     note = ""
     if v["source"] == "jobscz" and not v["description_html"]:
@@ -438,6 +605,7 @@ def render_detail(conn, vacancy_id: int, f: Filters) -> bytes | None:
         "Пропустить <kbd>S</kbd></button>"
         '<button name="status" value="new" data-key="n">Вернуть в новые</button></form>'
     )
+    draft = _draft_block(apply.drafts(conn).get(v["id"])) if v["status"] == "apply" else ""
     facts = [
         _salary(v),
         ", ".join(_MODES.get(m, m) for m in (v["work_mode"] or "").split(",") if m),
@@ -456,12 +624,16 @@ def render_detail(conn, vacancy_id: int, f: Filters) -> bytes | None:
         f'<a href="{_e(v["url"])}" target="_blank" rel="noopener noreferrer">'
         "Открыть на сайте ↗</a></div>"
         + (f'<div class="meta facts">{facts_html}</div>' if facts_html else "")
-        + f"{status}{_score_block(v)}{_pitch_block(conn, v)}{note}"
+        + f"{status}{draft}{_score_block(v)}{_pitch_block(conn, v, profile)}"
+        f"{_applied_block(v, hidden)}{note}"
         '<h2 class="sec">Описание вакансии</h2>'
         f'<div class="desc">{_e(v["description_text"]) or "Описание не сохранено."}</div>'
         f"{actions}"
     )
     return page(v["title"], body, PITCH_JS)
+
+
+IDLE = {"running": False, "done": 0, "total": 0, "error": None}
 
 
 class App:
@@ -473,6 +645,9 @@ class App:
     ) -> None:
         self.db_path = db_path
         self.runner = runner
+        self.http_factory = HttpClient
+        self.run = dict(IDLE)  # progress of the background preparation of applications
+        self._run_lock = threading.Lock()
         self.profile_path = profile_path or os.getenv("JOBS_PROFILE_PATH", "data/profile.md")
         db.connect(db_path).close()  # create / migrate once at startup
 
@@ -482,23 +657,110 @@ class App:
         return [body]
 
     def handle(self, environ) -> Response:
+        if not _local_host(environ):
+            return _text("403 Forbidden", "Only http://127.0.0.1 is served")
         method = environ["REQUEST_METHOD"]
         path = environ.get("PATH_INFO", "/")
         query = parse_qs(environ.get("QUERY_STRING", ""))
         conn = db.connect(self.db_path)
         try:
             if method == "GET" and path == "/":
-                return _html(render_list(conn, filters_from(query)))
+                return _html(render_list(conn, filters_from(query), self.run))
             if method == "GET" and (m := re.fullmatch(r"/v/(\d+)", path)):
-                html = render_detail(conn, int(m.group(1)), filters_from(query))
+                html = render_detail(conn, int(m.group(1)), filters_from(query), self._profile())
                 return _html(html) if html else _text("404 Not Found", "Вакансия не найдена")
             if method == "POST" and (m := re.fullmatch(r"/v/(\d+)/status", path)):
                 return self._set_status(conn, environ, int(m.group(1)))
+            if method == "GET" and path == "/prepare":
+                return _json("200 OK", self.run)
+            if method == "POST" and path in ("/prepare", "/closed"):
+                return self._apply_action(conn, environ, path)
+            if method == "POST" and (m := re.fullmatch(r"/v/(\d+)/text", path)):
+                return self._save_text(conn, environ, int(m.group(1)))
+            if method == "POST" and (m := re.fullmatch(r"/v/(\d+)/applied", path)):
+                return self._set_applied(conn, environ, int(m.group(1)))
             if method == "POST" and (m := re.fullmatch(r"/v/(\d+)/pitch", path)):
                 return self._make_pitch(conn, environ, int(m.group(1)))
             return _text("404 Not Found", "Not found")
         finally:
             conn.close()
+
+    def _profile(self) -> str | None:
+        """The profile, or None when it is missing: pages still open without it."""
+        try:
+            return scoring.load_profile(self.profile_path)
+        except (OSError, ValueError):
+            return None
+
+    def _apply_action(self, conn, environ, path: str) -> Response:
+        """Buttons above the chosen vacancies: prepare them, or drop the closed ones."""
+        if not _same_origin(environ):
+            return _text("403 Forbidden", "Cross-origin request refused")
+        market = filters_from(_form(environ)).market
+        if path == "/closed":
+            apply.skip_closed(conn, market)
+        else:
+            self.start_preparing(market)
+        back = filters_qs(Filters(status="apply", market=market))
+        return "303 See Other", [("Location", f"/?{back}")], b""
+
+    def start_preparing(self, market: str | None) -> threading.Thread | None:
+        """Prepare in the background; None when a run is already going on."""
+        with self._run_lock:
+            if self.run["running"]:
+                return None
+            self.run = {**IDLE, "running": True}
+        thread = threading.Thread(target=self._prepare, args=(market,), daemon=True)
+        thread.start()
+        return thread
+
+    def _prepare(self, market: str | None) -> None:
+        def progress(done: int, total: int) -> None:
+            self.run = {**self.run, "done": done, "total": total}
+
+        def runner() -> scoring.Runner:
+            return self.runner or scoring.runner_from_env("PITCH")
+
+        error = None
+        try:
+            profile = scoring.load_profile(self.profile_path)
+            with contextlib.closing(db.connect(self.db_path)) as conn:
+                delay = float(os.getenv("JOBS_REQUEST_DELAY") or 1)
+                apply.prepare(conn, market, profile, runner, self.http_factory, delay, progress)
+        except Exception as e:  # shown on the page; the thread must not die silently
+            log.exception("preparing applications failed")
+            error = str(e)[:300]
+        self.run = {**IDLE, "error": error}
+
+    def _save_text(self, conn, environ, vacancy_id: int) -> Response:
+        if not _same_origin(environ):
+            return _json("403 Forbidden", {"error": "cross-origin request refused"})
+        v = db.get_vacancy(conn, vacancy_id)
+        text = (_first(_form(environ), "text") or "").replace("\r\n", "\n")
+        if v is None or not text or len(text) > MAX_EDITED_CHARS:
+            return _json("400 Bad Request", {"error": f"текст: 1–{MAX_EDITED_CHARS} знаков"})
+        ihash = pitch.input_hash(v, self._profile() or "")
+        if not pitch.save_edited(conn, vacancy_id, text, ihash):
+            return _json("404 Not Found", {"error": "сначала сгенерируйте письмо"})
+        return _json("200 OK", {"saved": True})
+
+    def _set_applied(self, conn, environ, vacancy_id: int) -> Response:
+        """Record a sent application (or, with an empty channel, undo that)."""
+        if not _same_origin(environ):
+            return _text("403 Forbidden", "Cross-origin request refused")
+        if db.get_vacancy(conn, vacancy_id) is None:
+            return _text("404 Not Found", "Вакансия не найдена")
+        form = _form(environ)
+        channel = _first(form, "channel")
+        if channel and channel not in CHANNELS:
+            return _text("400 Bad Request", "Unknown channel")
+        f = filters_from(form, prefix="f_")
+        if channel is None:
+            db.unmark_applied(conn, vacancy_id)
+            return "303 See Other", [("Location", f"/v/{vacancy_id}?{filters_qs(f)}")], b""
+        next_id = db.next_vacancy_id(conn, f, vacancy_id)
+        db.mark_applied(conn, vacancy_id, channel)
+        return _go_next(next_id, f)
 
     def _make_pitch(self, conn, environ, vacancy_id: int) -> Response:
         if not _same_origin(environ):
@@ -510,7 +772,7 @@ class App:
             profile = scoring.load_profile(self.profile_path)
         except (OSError, ValueError) as e:
             return _json("500 Internal Server Error", {"error": f"профиль: {e}"})
-        runner = self.runner or scoring.runner_from_env()
+        runner = self.runner or scoring.runner_from_env("PITCH")
         try:
             p = pitch.generate(v, profile, runner)
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
@@ -525,8 +787,7 @@ class App:
             return _text("403 Forbidden", "Cross-origin request refused")
         if db.get_vacancy(conn, vacancy_id) is None:
             return _text("404 Not Found", "Вакансия не найдена")
-        size = int(environ.get("CONTENT_LENGTH") or 0)
-        form = parse_qs(environ["wsgi.input"].read(size).decode())
+        form = _form(environ)
         status = _first(form, "status")
         if status not in STATUSES:
             return _text("400 Bad Request", "Unknown status")
@@ -534,8 +795,23 @@ class App:
         next_id = db.next_vacancy_id(conn, f, vacancy_id)
         reason = _first(form, "reason") if status == "skip" else None
         db.set_status(conn, vacancy_id, status, reason)
-        location = f"/v/{next_id}?{filters_qs(f)}" if next_id else f"/?{filters_qs(f)}"
-        return "303 See Other", [("Location", location)], b""
+        return _go_next(next_id, f)
+
+
+def _form(environ) -> dict[str, list[str]]:
+    size = int(environ.get("CONTENT_LENGTH") or 0)
+    return parse_qs(environ["wsgi.input"].read(size).decode())
+
+
+def _go_next(next_id: int | None, f: Filters) -> Response:
+    """To the next vacancy of the list the user came from, or back to that list."""
+    location = f"/v/{next_id}?{filters_qs(f)}" if next_id else f"/?{filters_qs(f)}"
+    return "303 See Other", [("Location", location)], b""
+
+
+def _local_host(environ) -> bool:
+    """A foreign Host header means another site's name was pointed at this server."""
+    return urlsplit(f"//{environ.get('HTTP_HOST', '')}").hostname in ("127.0.0.1", "localhost")
 
 
 def _same_origin(environ) -> bool:

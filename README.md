@@ -37,11 +37,15 @@ apply, later or skip.
    a need to be in Ukraine or to work as a Ukrainian sole proprietor (FOP) is flagged, not
    penalised.
 4. **Review.** `jobservice serve` opens a local page (127.0.0.1 only) with tabs for new, apply,
-   later and skipped ads, text search, sorting by overall or per-track score or by entry barrier,
+   sent, later and skipped ads, text search, sorting by overall or per-track score or by entry barrier,
    and keyboard shortcuts: **A** apply, **L** later, **S** skip with a reason. Opening an ad
-   also drafts a ready-to-paste answer to StartupJobs' "Jak mohu vaši firmu posunout vpřed?"
-   (a short cover letter in the ad's language, facts only from my profile), with copy and
-   regenerate buttons. I paste and send it myself.
+   also drafts a cover letter in the ad's language, facts only from my profile (for StartupJobs a
+   shorter answer to its form question "Jak mohu vaši firmu posunout vpřed?"), with copy and
+   regenerate buttons. I paste and send it myself, then mark how it was sent; the "Sent" tab
+   lists every application with its date and channel.
+5. **Prepare applications.** On the "apply" tab one button checks every chosen ad (still open?
+   where does one apply?), picks the base CV by track and language (`JOBS_CV_*` in `.env`) and
+   writes or refreshes the letters. Nothing is sent: I review each prepared application.
 
 ## Sources
 

@@ -378,3 +378,67 @@ def test_every_source_has_a_label():
     from jobservice.web import SOURCE_LABELS
 
     assert set(SOURCES) <= set(SOURCE_LABELS)
+
+
+# ---- sent applications -----------------------------------------------------------------
+
+
+def test_marking_applied_moves_it_to_the_sent_list(app):
+    a, path = app
+    for vid in ("1", "3"):
+        request(a, "POST", f"/v/{vid}/status", form={"status": "apply"})
+    status, headers, _ = request(
+        a, "POST", "/v/1/applied", form={"channel": "email", "f_status": "apply"}
+    )
+    assert status == "303 See Other" and headers["Location"] == "/v/3?status=apply"
+    assert ids_in_order(path, status="apply") == ["Old Undated Job"]
+
+    _, _, html = request(a, "GET", "/", "status=applied")
+    assert 'Отправлено<span class="n">1</span>' in html
+    assert "Python Developer" in html and "Firm 1" in html and "<td>E-mail</td>" in html
+    assert "Old Undated Job" not in html
+
+    _, _, html = request(a, "GET", "/v/1")
+    assert "Отклик отправлен 20" in html and "Отменить отметку" in html
+
+
+def test_applied_can_be_undone_and_marking_twice_keeps_the_date(app):
+    a, path = app
+    conn = db.connect(path)
+    db.mark_applied(conn, 1, "board")
+    conn.execute("UPDATE applications SET sent_at = '2026-12-01T10:00:00+00:00'")
+    conn.commit()
+    db.mark_applied(conn, 1, "company")
+    row = db.list_applied(conn)[0]
+    assert (row["sent_at"][:10], row["channel"]) == ("2026-12-01", "company")
+    request(a, "POST", "/v/1/applied", form={"channel": ""})
+    assert db.list_applied(conn) == []
+    assert db.get_vacancy(conn, 1)["status"] == "apply"  # still chosen, just not sent
+    conn.close()
+
+
+def test_sent_list_is_shared_by_all_markets(app):
+    a, path = app
+    conn = db.connect(path)
+    db.upsert(conn, Vacancy(source="dou", external_id="u", title="UA QA", url="https://ua/1",
+                            market="ua"))  # fmt: skip
+    db.mark_applied(conn, 1, "board")
+    db.mark_applied(conn, 4, "board")
+    conn.close()
+    for market in ("cz", "ua"):
+        _, _, html = request(a, "GET", "/", f"status=applied&market={market}")
+        assert "UA QA" in html and "Python Developer" in html
+        assert 'Отправлено<span class="n">2</span>' in html
+
+
+@pytest.mark.parametrize(
+    ("path", "form", "headers", "expected"),
+    [
+        ("/v/1/applied", {"channel": "pigeon"}, None, "400 Bad Request"),
+        ("/v/99/applied", {"channel": "email"}, None, "404 Not Found"),
+        ("/v/1/applied", {"channel": "email"}, {"HTTP_ORIGIN": "https://evil.x"}, "403 Forbidden"),
+    ],
+)
+def test_applied_errors(app, path, form, headers, expected):
+    a, _ = app
+    assert request(a, "POST", path, form=form, headers=headers)[0] == expected
