@@ -122,15 +122,3 @@ def company(posting: dict) -> str | None:
 
 def is_remote(posting: dict) -> bool:
     return str(posting.get("jobLocationType") or "").upper() == "TELECOMMUTE"
-
-
-def locality(posting: dict) -> str | None:
-    """City of the first jobLocation ("Berlin"), or a plain address string ("Worldwide")."""
-    loc = posting.get("jobLocation")
-    loc = loc[0] if isinstance(loc, list) and loc else loc
-    address = loc.get("address") if isinstance(loc, dict) else None
-    if isinstance(address, str):
-        return address.strip() or None
-    if isinstance(address, dict):
-        return address.get("addressLocality") or None
-    return None

@@ -18,7 +18,7 @@ from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlencode, urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-from jobservice import apply, db, pitch, scoring
+from jobservice import apply, browser, db, pitch, scoring
 from jobservice.db import APPLIED, CHANNELS, FILTERED, MARKETS, STATUSES, Filters
 from jobservice.http import HttpClient
 
@@ -44,6 +44,7 @@ SOURCE_LABELS = {
     "dou": "DOU.ua",
     "djinni": "Djinni",
     "nofluffjobs": "NoFluffJobs",
+    # Sources that are no longer collected; their stored vacancies still need a name.
     "euremotejobs": "EU Remote Jobs",
     "nextleveljobs": "Next Level Jobs",
     "weworkremotely": "We Work Remotely",
@@ -203,6 +204,47 @@ def _draft_block(d) -> str:
         else ""
     )
     return f'<p class="draft">{_draft_line(d)}{link}</p>'
+
+
+def _send_block(v, d, letter: str | None, form: dict) -> str:
+    """Fill in the form, look at it, then confirm: the only place that sends an application."""
+    if _view(v) == APPLIED:
+        return ""
+    mine = form["vacancy_id"] == v["id"]
+    state = form["state"]
+
+    def button(action: str, label: str, cls: str = "") -> str:
+        return (
+            f'<form method="post" action="/v/{v["id"]}/{action}">'
+            f'<button class="{cls}">{label}</button></form>'
+        )
+
+    if mine and state in (browser.FILLING, browser.SENDING):
+        text = "Заполняю форму…" if state == browser.FILLING else "Отправляю…"
+        return f'<section class="prep" id="form" data-state="{state}"><b>{text}</b></section>'
+    if mine and state == browser.FILLED:
+        cv = Path(d["cv"]).name if d and d["cv"] else ""
+        return (
+            f'<section class="prep" id="form" data-state="{state}">'
+            "<b>Форма заполнена, проверьте её в окне браузера</b>"
+            f'<span class="meta">Компания: {_e(v["company"])} · Резюме: {_e(cv)} '
+            "(загрузится после подтверждения). В окне ничего не нажимайте: отправит сервис.</span>"
+            f"{button('send', 'Подтвердить и отправить', 'apply')}{button('cancel', 'Отмена')}"
+            "</section>"
+        )
+    if mine and state == browser.UNKNOWN:
+        return f'<p class="warn">Непонятно, ушёл ли отклик: {_e(form["message"])}</p>'
+    error = f'<span class="warn">{_e(form["message"])}</span>' if mine and form["message"] else ""
+    ready = d is not None and d["state"] == apply.READY and browser.fillable(d["url"])
+    if not (ready and letter):
+        return error
+    if state in browser.BUSY:
+        return '<p class="note">Сейчас открыта форма другой вакансии.</p>'
+    return (
+        f'<section class="prep">{button("fill", "Заполнить форму", "apply")}'
+        '<span class="meta">Откроет окно браузера и заполнит форму. Отправка только после '
+        f"вашего подтверждения.</span>{error}</section>"
+    )
 
 
 def _prepare_block(f: Filters, drafts, run: dict) -> str:
@@ -455,6 +497,16 @@ if (box) {
 """
 
 
+FORM_JS = """
+const form = document.getElementById('form');
+if (form) {
+  const timer = setInterval(async () => {
+    const d = await (await fetch('/form')).json();
+    if (d.state !== form.dataset.state) { clearInterval(timer); location.reload(); }
+  }, 1000);
+}
+"""
+
 PREPARE_JS = """
 const prep = document.getElementById('prep');
 if (prep && prep.dataset.running) {
@@ -567,7 +619,9 @@ def render_list(conn, f: Filters, run: dict | None = None) -> bytes:
                 f'{"".join(tabs)}</nav>{filters}{listing}', PREPARE_JS)  # fmt: skip
 
 
-def render_detail(conn, vacancy_id: int, f: Filters, profile: str | None = None) -> bytes | None:
+def render_detail(
+    conn, vacancy_id: int, f: Filters, profile: str | None = None, form: dict | None = None
+) -> bytes | None:
     v = db.get_vacancy(conn, vacancy_id)
     if v is None:
         return None
@@ -605,7 +659,11 @@ def render_detail(conn, vacancy_id: int, f: Filters, profile: str | None = None)
         "Пропустить <kbd>S</kbd></button>"
         '<button name="status" value="new" data-key="n">Вернуть в новые</button></form>'
     )
-    draft = _draft_block(apply.drafts(conn).get(v["id"])) if v["status"] == "apply" else ""
+    draft = ""
+    if v["status"] == "apply":
+        d = apply.drafts(conn).get(v["id"])
+        letter = pitch.get_pitch(conn, v["id"])
+        draft = _draft_block(d) + _send_block(v, d, letter and letter["text"], form or NO_FORM)
     facts = [
         _salary(v),
         ", ".join(_MODES.get(m, m) for m in (v["work_mode"] or "").split(",") if m),
@@ -630,9 +688,10 @@ def render_detail(conn, vacancy_id: int, f: Filters, profile: str | None = None)
         f'<div class="desc">{_e(v["description_text"]) or "Описание не сохранено."}</div>'
         f"{actions}"
     )
-    return page(v["title"], body, PITCH_JS)
+    return page(v["title"], body, PITCH_JS + FORM_JS)
 
 
+NO_FORM = {"state": browser.IDLE, "vacancy_id": None, "message": None}
 IDLE = {"running": False, "done": 0, "total": 0, "error": None}
 
 
@@ -648,6 +707,7 @@ class App:
         self.http_factory = HttpClient
         self.run = dict(IDLE)  # progress of the background preparation of applications
         self._run_lock = threading.Lock()
+        self.form = browser.FormSession(self._sent)
         self.profile_path = profile_path or os.getenv("JOBS_PROFILE_PATH", "data/profile.md")
         db.connect(db_path).close()  # create / migrate once at startup
 
@@ -667,10 +727,16 @@ class App:
             if method == "GET" and path == "/":
                 return _html(render_list(conn, filters_from(query), self.run))
             if method == "GET" and (m := re.fullmatch(r"/v/(\d+)", path)):
-                html = render_detail(conn, int(m.group(1)), filters_from(query), self._profile())
+                html = render_detail(
+                    conn, int(m.group(1)), filters_from(query), self._profile(), self.form.status()
+                )
                 return _html(html) if html else _text("404 Not Found", "Вакансия не найдена")
             if method == "POST" and (m := re.fullmatch(r"/v/(\d+)/status", path)):
                 return self._set_status(conn, environ, int(m.group(1)))
+            if method == "GET" and path == "/form":
+                return _json("200 OK", self.form.status())
+            if method == "POST" and (m := re.fullmatch(r"/v/(\d+)/(fill|send|cancel)", path)):
+                return self._form_action(conn, environ, int(m.group(1)), m.group(2))
             if method == "GET" and path == "/prepare":
                 return _json("200 OK", self.run)
             if method == "POST" and path in ("/prepare", "/closed"):
@@ -703,6 +769,41 @@ class App:
             self.start_preparing(market)
         back = filters_qs(Filters(status="apply", market=market))
         return "303 See Other", [("Location", f"/?{back}")], b""
+
+    def _sent(self, vacancy_id: int) -> None:
+        """Called by the browser thread once the site showed its "sent" page."""
+        with contextlib.closing(db.connect(self.db_path)) as conn:
+            db.mark_applied(conn, vacancy_id, "board", "Отправлено сервисом через форму")
+
+    def _form_action(self, conn, environ, vacancy_id: int, action: str) -> Response:
+        # A sending action needs a proven origin: a missing header is not enough here.
+        if not environ.get("HTTP_ORIGIN") or not _same_origin(environ):
+            return _text("403 Forbidden", "Cross-origin request refused")
+        v = db.get_vacancy(conn, vacancy_id)
+        if v is None:
+            return _text("404 Not Found", "Вакансия не найдена")
+        if action == "cancel":
+            self.form.cancel(vacancy_id)
+        elif v["status"] != "apply" or v["sent_at"]:
+            return _text("409 Conflict", "Отклик уже отправлен или вакансия не выбрана")
+        elif action == "send":
+            if not self.form.confirm(vacancy_id):
+                return _text("409 Conflict", "Форма этой вакансии не открыта")
+        else:
+            d = apply.drafts(conn).get(vacancy_id)
+            letter = pitch.get_pitch(conn, vacancy_id)
+            if not (d and letter and d["state"] == apply.READY and browser.fillable(d["url"])):
+                return _text("409 Conflict", "Сначала подготовьте отклик")
+            try:
+                application = browser.Application(
+                    vacancy_id, v["title"], d["url"], letter["text"], Path(d["cv"]),
+                    **browser.applicant(),
+                )  # fmt: skip
+            except browser.FormError as e:
+                return _text("409 Conflict", str(e))
+            if not self.form.start(application):
+                return _text("409 Conflict", "Сейчас открыта форма другой вакансии")
+        return "303 See Other", [("Location", f"/v/{vacancy_id}?status=apply")], b""
 
     def start_preparing(self, market: str | None) -> threading.Thread | None:
         """Prepare in the background; None when a run is already going on."""

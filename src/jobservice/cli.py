@@ -161,10 +161,17 @@ def score(args: argparse.Namespace) -> int:
         limit=args.limit,
         rescore=args.rescore,
         ids=set(args.ids) if args.ids else None,
+        # An ad asked for by its id gets the full score with the reasons.
+        screener=None if args.ids else scoring.screener_from_env(),
+        screen_below=int(os.getenv("JOBS_SCREEN_BELOW") or 25),
     )
     _run_filters(conn)  # apply the score thresholds to the new scores
     conn.close()
-    log.info("scoring: %(scored)d scored, %(failed)d failed of %(pending)d pending", stats)
+    log.info(
+        "scoring: %(scored)d scored, %(screened)d screened out, %(failed)d failed "
+        "of %(pending)d pending",
+        stats,
+    )
     return 1 if stats["failed"] else 0
 
 

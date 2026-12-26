@@ -40,6 +40,13 @@ SCHEMA = {
     "required": ["score_ai", "score_qa", "score_hr", "entry_barrier", "fits", "gaps"],
     "additionalProperties": False,
 }
+# The first screen by a cheaper model: only the numbers, no reasons (see score_pending).
+_SCREEN_FIELDS = ("score_ai", "score_qa", "score_hr", "entry_barrier")
+SCREEN_SCHEMA = {
+    **SCHEMA,
+    "properties": {k: SCHEMA["properties"][k] for k in _SCREEN_FIELDS},
+    "required": list(_SCREEN_FIELDS),
+}
 UA_SCHEMA = {
     **SCHEMA,
     "properties": {
@@ -278,6 +285,11 @@ def runner_from_env(task: str = "SCORE") -> ClaudeCodeRunner:
     )
 
 
+def screener_from_env() -> ClaudeCodeRunner | None:
+    """The model of the first screen; None (no screening) unless JOBS_SCREEN_MODEL is set."""
+    return runner_from_env("SCREEN") if os.getenv("JOBS_SCREEN_MODEL") else None
+
+
 def load_profile(path: str | Path) -> str:
     text = Path(path).read_text(encoding="utf-8").strip()
     if not text:
@@ -341,17 +353,29 @@ def score_pending(
     rescore: bool = False,
     max_failures: int = 3,
     ids: set[int] | None = None,
+    screener: Runner | None = None,
+    screen_below: int = 25,
 ) -> dict[str, int]:
     """Score up to `limit` pending vacancies. Stops after `max_failures` errors in a row
-    (e.g. usage limit reached), so a broken setup doesn't burn through the whole queue."""
+    (e.g. usage limit reached), so a broken setup doesn't burn through the whole queue.
+
+    With a `screener` (a cheaper model) an ad whose best track it puts below `screen_below`
+    keeps that score; only the others go to `runner`. Keep the limit well below the pass mark:
+    the screen should drop obvious misfits, not decide close calls."""
     todo = [r for r in pending(conn, profile, rescore) if ids is None or r["id"] in ids][:limit]
-    stats = {"pending": len(todo), "scored": 0, "failed": 0}
+    stats = {"pending": len(todo), "scored": 0, "screened": 0, "failed": 0}
     streak = 0
     for row in todo:
         try:
             system = with_profile(system_prompt(row), profile)
-            out = runner(system, vacancy_prompt(row), schema(row))
-            s = parse_score(out, ua=is_ua(row))
+            prompt = vacancy_prompt(row)
+            used, s = screener, None
+            if screener:
+                out = screener(system, prompt, SCREEN_SCHEMA)
+                s = parse_score({**out, "fits": [], "gaps": []})
+            if s is None or s.score >= screen_below:
+                used = runner
+                s = parse_score(runner(system, prompt, schema(row)), ua=is_ua(row))
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             stats["failed"] += 1
             streak += 1
@@ -361,8 +385,8 @@ def score_pending(
                 break
             continue
         streak = 0
-        model = getattr(runner, "model_used", None)
+        model = getattr(used, "model_used", None)
         save_score(conn, row["id"], s, model, input_hash(row, profile), prompt_version(row))
-        stats["scored"] += 1
+        stats["scored" if used is runner else "screened"] += 1
         log.info("%3d %-2s %s | %s", s.score, s.best_track, row["title"], row["company"] or "")
     return stats

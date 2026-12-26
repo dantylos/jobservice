@@ -32,6 +32,7 @@ apply, later or skip.
    profile (three base CVs for three tracks: AI, QA, HR), to Claude through Claude Code in
    headless mode (`claude -p`, no tools, JSON-schema output). The model returns a 0-100 score
    per track, the entry barrier, and up to three points on why the ad fits and what is missing.
+   Optionally a cheaper model screens out obvious misfits first (`JOBS_SCREEN_MODEL`).
    Scores are stored with a hash of the prompt version, profile and ad text, so only new or
    changed ads are scored again. Ukrainian remote ads get extra, separately versioned rules:
    a need to be in Ukraine or to work as a Ukrainian sole proprietor (FOP) is flagged, not
@@ -45,7 +46,9 @@ apply, later or skip.
    lists every application with its date and channel.
 5. **Prepare applications.** On the "apply" tab one button checks every chosen ad (still open?
    where does one apply?), picks the base CV by track and language (`JOBS_CV_*` in `.env`) and
-   writes or refreshes the letters. Nothing is sent: I review each prepared application.
+   writes or refreshes the letters. Nothing is sent at this step.
+6. **Send.** For the standard Jobs.cz form the service fills it in in a visible browser window
+   (Playwright); the CV is uploaded and the form sent only after I confirm that application.
 
 ## Sources
 
@@ -57,11 +60,6 @@ apply, later or skip.
   fetched once per new vacancy.
 - **NoFluffJobs:** its RSS feed of all offers; only offers whose link names Prague or remote
   work (and no senior title) are opened for the schema.org JobPosting data.
-- **EU Remote Jobs:** the newest job sitemap; each new listing page is opened once for its
-  JobPosting data. The site's terms forbid automated collection; I collect anyway, for my own
-  job search only, at my own risk.
-- **Next Level Jobs:** the job sitemap; each new page is opened once for its JobPosting data and
-  experience level. At most `JOBS_NEXTLEVELJOBS_MAX_PAGES` pages per run.
 - **We Work Remotely:** its public RSS feed (latest ~100 listings with descriptions, one request
   per run). The applicant countries or region decide whether a listing is open to Czechia.
 - **Remote OK:** its public JSON API (latest ~100 listings, one request per run). The API terms
@@ -112,8 +110,7 @@ every push.
 - [x] Ukrainian remote vacancies from DOU.ua and Djinni (RSS)
 - [x] Hard filters and duplicate merging
 - [x] Local review page
-- [x] NoFluffJobs (EU Remote Jobs and Next Level Jobs are off by default: slow, few junior fits;
-  `jobservice collect --source euremotejobs` still runs them)
+- [x] NoFluffJobs
 - [x] We Work Remotely (RSS) and Remote OK (API)
 - [ ] More sources: Prace.cz, e-mail job alerts
 - [x] LLM scoring of each ad against my profile, with "why it fits / what is missing"

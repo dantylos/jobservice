@@ -87,7 +87,7 @@ profile (three base CVs for three career tracks plus preferences) and the ad.
   5. Practicalities (1-2 sentences, with the language sentence in Czech) and an invitation to an
      interview.
   6. Closing ("S pozdravem" / "Best regards" / "З повагою") and the candidate's full name on the
-     next line.
+     next line, in Latin letters exactly as in the profile.
 - Length: 900-1400 characters in total (half a page to one page).
 """
 )

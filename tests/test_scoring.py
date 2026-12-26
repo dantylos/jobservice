@@ -109,7 +109,7 @@ def test_pending_skips_decided_filtered_and_up_to_date(conn):
 def test_score_pending_saves_scores(conn):
     runner = FakeRunner([GOOD, {**GOOD, "score_ai": 90}, GOOD])
     stats = scoring.score_pending(conn, runner, PROFILE)
-    assert stats == {"pending": 3, "scored": 3, "failed": 0}
+    assert stats == {"pending": 3, "scored": 3, "screened": 0, "failed": 0}
     rows = {r["vacancy_id"]: r for r in conn.execute("SELECT * FROM scores")}
     assert rows[2]["score"] == 90 and rows[2]["best_track"] == "ai"  # ids are scored newest first
     assert rows[1]["model"] == "fake-model"
@@ -119,13 +119,13 @@ def test_score_pending_saves_scores(conn):
 
 def test_score_pending_respects_limit(conn):
     stats = scoring.score_pending(conn, FakeRunner([GOOD]), PROFILE, limit=1)
-    assert stats == {"pending": 1, "scored": 1, "failed": 0}
+    assert stats == {"pending": 1, "scored": 1, "screened": 0, "failed": 0}
 
 
 def test_score_pending_continues_after_one_failure(conn):
     runner = FakeRunner([RuntimeError("boom"), {**GOOD, "score_qa": 200}, GOOD])
     stats = scoring.score_pending(conn, runner, PROFILE)
-    assert stats == {"pending": 3, "scored": 1, "failed": 2}
+    assert stats == {"pending": 3, "scored": 1, "screened": 0, "failed": 2}
 
 
 def test_score_pending_stops_after_failures_in_a_row(conn):
@@ -347,3 +347,63 @@ def test_ukraine_only_yes_is_filtered_out_and_still_rescored(conn):
     apply_filters(conn, FilterConfig())
     reason = conn.execute("SELECT filter_reason FROM vacancies WHERE id = ?", (ua_id,)).fetchone()
     assert reason[0] is None  # "likely" stays visible, marked in gaps
+
+
+# ---- first screen by a cheaper model ---------------------------------------------------
+
+
+def _numbers(qa: int) -> dict:
+    return {"score_ai": 3, "score_qa": qa, "score_hr": 1, "entry_barrier": "medium"}
+
+
+def test_screen_drops_misfits_and_passes_the_rest_to_the_main_model(conn):
+    screener = FakeRunner([_numbers(24), _numbers(25), _numbers(60)])
+    screener.model_used = "cheap"
+    runner = FakeRunner([GOOD, GOOD])
+    stats = scoring.score_pending(conn, runner, PROFILE, screener=screener, screen_below=25)
+    assert stats == {"pending": 3, "scored": 2, "screened": 1, "failed": 0}
+    rows = conn.execute("SELECT score, model, fits FROM scores ORDER BY score").fetchall()
+    assert [tuple(r) for r in rows][0] == (24, "cheap", "[]")
+    assert [(r["score"], r["model"]) for r in rows][1:] == [(82, "fake-model")] * 2
+    assert scoring.pending(conn, PROFILE) == []  # screened ads are done, not queued again
+
+
+def test_screen_works_for_ukrainian_ads_without_the_ukraine_only_answer(conn):
+    conn.execute("UPDATE vacancies SET market = 'ua'")
+    screener = FakeRunner([_numbers(5)] * 3)
+    stats = scoring.score_pending(conn, FakeRunner([]), PROFILE, screener=screener)
+    assert stats["screened"] == 3
+    assert "ukraine_only" not in scoring.SCREEN_SCHEMA["properties"]
+
+
+def test_screen_errors_count_as_failures_and_stop_the_run(conn):
+    screener = FakeRunner([RuntimeError("limit")] * 3)
+    runner = FakeRunner([GOOD])
+    stats = scoring.score_pending(conn, runner, PROFILE, screener=screener)
+    assert stats["failed"] == 3 and runner.calls == []
+
+
+def test_screener_is_off_unless_configured(monkeypatch):
+    monkeypatch.delenv("JOBS_SCREEN_MODEL", raising=False)
+    assert scoring.screener_from_env() is None
+    monkeypatch.setenv("JOBS_SCREEN_MODEL", "sonnet")
+    monkeypatch.setenv("JOBS_SCREEN_EFFORT", "low")
+    s = scoring.screener_from_env()
+    assert (s.model, s.effort) == ("sonnet", "low")
+
+
+@pytest.mark.parametrize(("extra", "screened"), [([], True), (["--id", "1"], False)])
+def test_cli_screens_except_for_explicit_ids(tmp_path, monkeypatch, extra, screened):
+    from jobservice.cli import main
+
+    (tmp_path / "p.md").write_text(PROFILE)
+    path = tmp_path / "j.db"
+    c = db.connect(path)
+    db.upsert(c, Vacancy(source="jobscz", external_id="1", title="QA", url="https://x/1"))
+    c.close()
+    screener = FakeRunner([_numbers(10)])
+    monkeypatch.setattr(scoring, "runner_from_env", lambda: FakeRunner([GOOD]))
+    monkeypatch.setattr(scoring, "screener_from_env", lambda: screener)
+    assert main(["score", "--db", str(path), "--profile", str(tmp_path / "p.md"), *extra]) == 0
+    score = db.connect(path).execute("SELECT score FROM scores").fetchone()[0]
+    assert (score == 10, bool(screener.calls)) == (screened, screened)

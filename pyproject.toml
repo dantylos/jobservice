@@ -5,6 +5,7 @@ description = "Job vacancy collector for Jobs.cz and StartupJobs.cz into SQLite"
 requires-python = ">=3.12.10"
 dependencies = [
     "httpx>=0.28.1",
+    "playwright>=1.66.1",
     "python-dotenv>=1.2.4",
     "selectolax>=1.0.2",
 ]
