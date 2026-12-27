@@ -72,7 +72,7 @@ def browser_path(env: Mapping[str, str] = os.environ) -> str:
 
 
 def fillable(url: str | None) -> bool:
-    """Only the standard Jobs.cz form is known here."""
+    """Only the standard Jobs.cz form (either layout) is known here."""
     parts = urlsplit(url or "")
     return (
         parts.scheme == "https"
@@ -83,84 +83,137 @@ def fillable(url: str | None) -> bool:
 
 # ---- the form --------------------------------------------------------------------------
 
-_OPT_OUT = "almaGdprConsent.hasBusinessAdvertsOptOut"
-_CONSENTS = ("almaGdprConsent.hasAlmaCareerCentralConsent", "hasCompanyGdprConsentGranted")
+
+@dataclass(slots=True, frozen=True)
+class Layout:
+    """Jobs.cz serves its form in two versions, sometimes at the same address."""
+
+    fields: Mapping[str, str]  # our name -> name attribute on the page
+    title: str  # selector of the text that holds the vacancy's title
+    cv: str
+    uploaded: str  # selector of the text that shows the chosen CV
+    uploaded_text: str  # what it says once the file is accepted, besides the file's name
+    opt_out: str
+    unfold: str  # shows the opt-out box
+    consents: tuple[str, ...]  # must stay unticked
+
+    @property
+    def form(self) -> str:
+        return f'form:has([name="{self.fields["first_name"]}"])'
+
+
+NEW = Layout(
+    fields={"first_name": "firstName", "last_name": "surname", "email": "email",
+            "phone": "phone", "letter": "text"},
+    title="main",
+    cv="[name=cv]",
+    uploaded="form:has([name=firstName])",
+    uploaded_text="Soubor byl úspěšně nahrán",
+    opt_out="almaGdprConsent.hasBusinessAdvertsOptOut",
+    unfold="button:has-text('Odhlásit z')",
+    consents=("almaGdprConsent.hasAlmaCareerCentralConsent", "hasCompanyGdprConsentGranted"),
+)  # fmt: skip
+# Its hidden hp_field_* inputs are traps that people don't see: they must stay empty.
+CLASSIC = Layout(
+    fields={"first_name": "jobad_application[firstName]", "last_name": "jobad_application[surname]",
+            "email": "jobad_application[email]", "phone": "jobad_application[phone]",
+            "letter": "jobad_application[coverLetter]"},
+    title="h1",
+    cv="#customCvs",  # its name changes once a file is chosen
+    uploaded="[data-component=application-custom-cv] ul",
+    uploaded_text="",
+    opt_out="jobad_application[optoutBusinessAdverts]",
+    unfold="[data-component=application-optout-business-ads-link]",
+    consents=("jobad_application[acceptTerms]", "jobad_application[lmcTermsAccepted]"),
+)  # fmt: skip
 
 
 def _field(page: Page, name: str):
     return page.locator(f'form [name="{name}"]')
 
 
+def find_layout(page: Page) -> Layout:
+    """Wait for the form and tell which version it is."""
+    try:
+        page.locator(f"{NEW.form}, {CLASSIC.form}").first.wait_for(timeout=15_000)
+    except PlaywrightError as e:
+        raise FormError("на странице нет ожидаемой формы, подайтесь вручную") from e
+    return CLASSIC if page.locator(CLASSIC.form).count() else NEW
+
+
+def _decline_cookies(page: Page) -> None:
+    """Optional cookies only; the banner comes late and may cover the button."""
+    decline = page.get_by_role("button", name=re.compile("odmítnout|nezbytn", re.I))
+    for button in decline.all():
+        if button.is_visible():
+            button.click()
+            return
+
+
 def _words(text: str) -> str:
     return " ".join(re.findall(r"\w+", _normalize(text)))
 
 
-def _wrong_fields(page: Page, texts: Mapping[str, str]) -> list[str]:
+def _wrong_fields(page: Page, layout: Layout, a: Application) -> list[str]:
     wrong = []
-    for name, value in texts.items():
-        got = _field(page, name).input_value()
+    for key, name in layout.fields.items():
+        got, value = _field(page, name).input_value(), getattr(a, key)
         # The site may reformat the phone number, so only its digits are compared.
-        same = _digits(got).endswith(_digits(value)[-9:]) if name == "phone" else got == value
+        same = _digits(got).endswith(_digits(value)[-9:]) if key == "phone" else got == value
         if not same:
-            wrong.append(name)
+            wrong.append(key)
     return wrong
 
 
-def fill(page: Page, a: Application) -> None:
-    """Fill in everything except the CV and read it back. Nothing leaves the browser: the site
-    uploads a file as soon as it is chosen, so the CV waits for the confirmation (attach)."""
+def fill(page: Page, a: Application) -> Layout:
+    """Fill in everything except the CV and read it back. Nothing leaves the browser: the site may
+    upload a file as soon as it is chosen, so the CV waits for the confirmation (attach)."""
     page.goto(a.url, wait_until="load")
-    try:
-        _field(page, "firstName").wait_for(timeout=15_000)
-    except PlaywrightError as e:
-        raise FormError("на странице нет ожидаемой формы, подайтесь вручную") from e
-    if _words(a.title) not in _words(page.locator("main").inner_text()):
+    layout = find_layout(page)
+    if _words(a.title) not in _words(" ".join(page.locator(layout.title).all_inner_texts())):
         raise FormError("форма открылась для другой вакансии")
-    # Decline optional cookies if asked; the banner may also cover the button.
-    decline = page.get_by_role("button", name=re.compile("odmítnout|nezbytn", re.I))
-    if decline.count() and decline.first.is_visible():
-        decline.first.click()
+    _decline_cookies(page)
 
-    texts = {"firstName": a.first_name, "surname": a.last_name, "email": a.email,
-             "phone": a.phone, "text": a.letter}  # fmt: skip
     # While the page's scripts are still starting they may reset the fields: fill until it stays.
     for _ in range(5):
-        for name, value in texts.items():
-            _field(page, name).fill(value)
+        for key, name in layout.fields.items():
+            _field(page, name).fill(getattr(a, key))
         page.wait_for_timeout(700)
-        if not _wrong_fields(page, texts):
+        if not _wrong_fields(page, layout, a):
             break
+    _decline_cookies(page)
     # Sending also subscribes to job e-mails unless a box in a folded section is ticked.
-    opt_out = _field(page, _OPT_OUT)
-    unfold = page.get_by_role("button", name=re.compile("Odhlásit z.odběru"))
+    opt_out = _field(page, layout.opt_out)
+    unfold = page.locator(layout.unfold)
     for _ in range(4):
         try:
             opt_out.check(timeout=2_000)
             break
         except PlaywrightError:  # still folded (its size alone does not tell)
             if unfold.count():
-                unfold.click(timeout=5_000)
+                unfold.first.click(timeout=5_000)
                 page.wait_for_timeout(600)
-    if wrong := _wrong_fields(page, texts):
+    if wrong := _wrong_fields(page, layout, a):
         raise FormError("поля заполнились неверно: " + ", ".join(wrong))
     if not opt_out.is_checked():
         raise FormError("не удалось отказаться от рассылки")
-    for name in _CONSENTS:
+    for name in layout.consents:
         box = _field(page, name)
         if box.count() and box.is_checked():
             raise FormError("на форме отмечено лишнее согласие")
-    check_complete(page)
+    check_complete(page, layout)
+    return layout
 
 
-def attach(page: Page, cv: Path) -> None:
-    """Choose the CV and wait for the site to upload it. Only after the confirmation."""
-    form = page.locator("form:has([name=firstName])")
-    _field(page, "cv").set_input_files(cv)
+def attach(page: Page, layout: Layout, cv: Path) -> None:
+    """Choose the CV and wait until the site shows it. Only after the confirmation."""
+    page.locator(layout.form).locator(layout.cv).set_input_files(cv)
+    shown = page.locator(layout.uploaded)
     try:
-        form.get_by_text("Soubor byl úspěšně nahrán").first.wait_for(timeout=45_000)
+        shown.get_by_text(layout.uploaded_text or cv.name).first.wait_for(timeout=45_000)
     except PlaywrightError as e:
         raise FormError("резюме не загрузилось, отклик не отправлен") from e
-    if cv.name not in form.inner_text():
+    if cv.name not in shown.inner_text():
         raise FormError("на форме другое резюме, отклик не отправлен")
 
 
@@ -168,9 +221,9 @@ def _digits(text: str) -> str:
     return re.sub(r"\D", "", text)
 
 
-def check_complete(page: Page) -> None:
+def check_complete(page: Page, layout: Layout) -> None:
     """The browser's own check: a required question we don't know must stop the sending."""
-    missing = page.locator("form:has([name=firstName])").evaluate(
+    missing = page.locator(layout.form).evaluate(
         "f => [...f.elements].filter(e => e.willValidate && !e.checkValidity())"
         ".map(e => (e.labels && e.labels[0] && e.labels[0].innerText) || e.name)"
     )
@@ -182,9 +235,9 @@ def _is_sent_page(url: str) -> bool:
     return any(path in urlsplit(url).path for path in SENT_PATHS)
 
 
-def submit(page: Page) -> bool:
+def submit(page: Page, layout: Layout) -> bool:
     """Press the button once. True only when the site shows its "sent" page."""
-    page.locator("form:has([name=firstName]) button[type=submit]").click(timeout=10_000)
+    page.locator(layout.form).locator("button[type=submit]").click(timeout=10_000)
     try:
         page.wait_for_url(_is_sent_page, timeout=30_000)
     except PlaywrightError:
@@ -249,7 +302,7 @@ class FormSession:
                     executable_path=browser_path(), headless=self.headless, chromium_sandbox=True
                 )
                 page = browser.new_page(no_viewport=not self.headless)
-                fill(page, a)
+                layout = fill(page, a)
                 with self._lock:
                     if not self._cancel.is_set():
                         self._set(FILLED)
@@ -261,10 +314,11 @@ class FormSession:
                     if not self._send.is_set():
                         self._set(IDLE)
                         return
-                attach(page, a.cv)
-                check_complete(page)
+                attach(page, layout, a.cv)
+                check_complete(page, layout)
+                _decline_cookies(page)
                 pressed = True
-                if submit(page):
+                if submit(page, layout):
                     self._set(SENT)
                     self.on_sent(a.vacancy_id)
                 else:

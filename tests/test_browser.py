@@ -26,17 +26,41 @@ můžete kdykoli.</button>
 <div id=more hidden><input type=checkbox name="almaGdprConsent.hasBusinessAdvertsOptOut"></div>
 EXTRA<button type=submit>Odeslat odpověď</button></form></main>"""
 
+# The other version of the form: other names, no <main>, and the CV goes out with the form.
+CLASSIC_FORM = """<!doctype html><meta charset=utf-8><h1>Tester &amp; QA</h1>
+<form name=jobad_application onsubmit="event.preventDefault();
+  const trap = this.elements['jobad_application[hp_field_input]'].value
+    || this.elements['jobad_application[hp_field_checkbox]'].checked;
+  fetch(trap ? '/trap' : '/submit', {method:'POST'}).then(
+  () => { if (!STUCK) location.href = '/odpoved-odeslana/1/?rps=0'; })">
+<input name="jobad_application[firstName]" required>
+<input name="jobad_application[surname]" required>
+<input name="jobad_application[email]" type=email required>
+<input name="jobad_application[phone]" type=tel>
+<textarea name="jobad_application[coverLetter]"></textarea>
+<div data-component=application-custom-cv><input id=customCvs name="jobad_application[customCvs]"
+  type=file onchange="this.name += '[]'; this.nextElementSibling.innerHTML =
+    '<li>' + this.files[0].name + '</li>'"><ul></ul></div>
+<input type=checkbox name="jobad_application[acceptTerms]">
+<input type=checkbox name="jobad_application[lmcTermsAccepted]">
+<a href="#" data-component=application-optout-business-ads-link
+  onclick="document.getElementById('more').hidden = false; return false">odhlásit</a>
+<div id=more hidden><input type=checkbox name="jobad_application[optoutBusinessAdverts]"></div>
+EXTRA<button type=submit>Odeslat odpověď</button><button type=button hidden>Odeslat</button>
+<div style="position:absolute;left:-999px"><input name="jobad_application[hp_field_input]">
+<input type=checkbox name="jobad_application[hp_field_checkbox]"></div></form>"""
+
 
 class Site:
-    def __init__(self):
+    def __init__(self, form):
         self.posts, self.extra, self.stuck = [], "", False
         site = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                html = FORM.replace("EXTRA", site.extra)
+                html = form.replace("EXTRA", site.extra)
                 html = html.replace("STUCK", str(site.stuck).lower())
-                self._answer("<h1>Odesláno</h1>" if "odeslano" in self.path else html)
+                self._answer("<h1>Odesláno</h1>" if "odesl" in self.path else html)
 
             def do_POST(self):
                 site.posts.append(self.path)
@@ -56,9 +80,10 @@ class Site:
         self.url = f"http://127.0.0.1:{self.server.server_port}/form"
 
 
-@pytest.fixture
-def site():
-    s = Site()
+@pytest.fixture(params=[FORM, CLASSIC_FORM], ids=["new", "classic"])
+def site(request):
+    s = Site(request.param)
+    s.uploads_first = request.param is FORM
     yield s
     s.server.shutdown()
 
@@ -106,7 +131,7 @@ def test_nothing_leaves_before_the_confirmation(has_browser, site, make):
     assert not s.confirm(1)  # a double click does not send twice
     s.thread.join(30)
     assert (s.state, sent) == (SENT, [1])
-    assert site.posts == ["/upload", "/submit"]
+    assert site.posts == (["/upload", "/submit"] if site.uploads_first else ["/submit"])
 
 
 def test_cancel_sends_nothing(has_browser, site, make):
@@ -135,7 +160,7 @@ def test_wrong_vacancy_or_unknown_question_stops(has_browser, site, make, title,
 
 def test_submit_without_the_sent_page_is_unknown(has_browser, site, make, monkeypatch):
     site.stuck = True
-    monkeypatch.setattr(browser, "submit", lambda page: False)
+    monkeypatch.setattr(browser, "submit", lambda page, layout: False)
     s = FormSession(lambda _: pytest.fail("marked as sent"), headless=True)
     s.start(make())
     wait(s, FILLED)
